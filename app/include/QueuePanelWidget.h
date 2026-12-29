@@ -4,9 +4,11 @@
 #include "harmonious/library/LyricsParser.h"
 #include "harmonious/library/TrackMetadata.h"
 
+#include <QComboBox>
 #include <QLabel>
 #include <QListWidget>
 #include <QPixmap>
+#include <QPushButton>
 #include <QWidget>
 
 #include <vector>
@@ -31,6 +33,8 @@ public:
     void setScopeDisplayMode(int mode);
     void setLyrics(const LyricsDocument& doc, const QString& trackTitle = "");
     void updateLyricPosition(double posSec);
+    void setAutoMixState(bool enabled, int style, double durSec);
+    void setAutoMixStatus(const QString& text, bool active = false);
     void refreshTheme();
 
 signals:
@@ -47,6 +51,7 @@ signals:
     void editTagsClicked();
     void expandLyricsRequested();
     void tracksDroppedToQueue(const QStringList& keys);
+    void autoMixConfigChanged(bool enabled, int style, double durSec);
 
 protected:
     bool eventFilter(QObject* watched, QEvent* event) override;
@@ -60,6 +65,11 @@ private:
     SpectrumMeterWidget* meterWidget_ = nullptr;
     SpectrumMeterWidget* scopeBigWidget_ = nullptr;
     QListWidget* queueList_ = nullptr;
+    QPushButton* autoMixBtn_ = nullptr;
+    QComboBox* autoMixStyleCombo_ = nullptr;
+    QComboBox* autoMixDurCombo_ = nullptr;
+    QLabel* autoMixStatusLabel_ = nullptr;
+    bool updatingAutoMix_ = false;
     LyricsWidget* lyricsWidget_ = nullptr;
     QLabel* phaseMetaLabel_ = nullptr;
 };

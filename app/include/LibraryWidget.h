@@ -53,6 +53,7 @@ signals:
     void playTracksRequested(const std::vector<harmonious::TrackRecord>& tracks, int startIndex);
     void playNextRequested(const harmonious::TrackRecord& track);
     void enqueueTracksRequested(const std::vector<harmonious::TrackRecord>& tracks);
+    void openInMashupRequested(const harmonious::TrackRecord& track, bool asVocals);
     void editTagsRequested(const harmonious::TrackRecord& track);
     void editTagsBatchRequested(const std::vector<harmonious::TrackRecord>& tracks);
     void scanTrackLoudnessRequested(const harmonious::TrackRecord& track);

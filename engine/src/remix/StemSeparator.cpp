@@ -948,23 +948,17 @@ bool StemSeparator::runNormalizedOverlapAdd(
     return true;
 }
 
-bool StemSeparator::separateTrack(const std::string& trackPath,
-                                  const std::string& moduleDir,
-                                  const std::string& cacheRoot,
-                                  int64_t maxCacheBytes,
-                                  const SeparationOptions& opts,
-                                  StemSet& outStems,
-                                  const std::function<void(double, const std::string&)>& progress,
-                                  std::atomic<bool>& cancel,
-                                  std::string* error) {
-    // Return immediately if stems are already cached.
-    StemSet cached = cachedStemsForTrack(trackPath, cacheRoot);
-    if (cached.complete()) {
-        outStems = cached;
-        if (progress) progress(1.0, "Loaded from stem cache");
-        return true;
-    }
-
+namespace {
+bool runSeparateWindow(const std::string& trackPath,
+                       double startSec,
+                       double endSec,
+                       const std::string& moduleDir,
+                       const std::string& outDir,
+                       const SeparationOptions& opts,
+                       StemSet& outStems,
+                       const std::function<void(double, const std::string&)>& progress,
+                       std::atomic<bool>& cancel,
+                       std::string* error) {
     const std::string ortPath = resolveOrtLibPath(moduleDir);
     const std::string modelPath = resolveModelPath(moduleDir);
     if (ortPath.empty() || modelPath.empty()) {
@@ -972,10 +966,10 @@ bool StemSeparator::separateTrack(const std::string& trackPath,
         return false;
     }
 
-    // 1. Decode source track read-only & resample to 44.1 kHz stereo
+    // 1. Decode source track (or window) read-only & resample to 44.1 kHz stereo
     if (progress) progress(0.04, "Decoding source audio...");
     AudioDecoder dec;
-    if (!dec.open(trackPath, error)) return false;
+    if (!dec.open(trackPath, error, startSec, endSec)) return false;
 
     const uint32_t srcRate = dec.format().sampleRate;
     const uint32_t srcCh = dec.format().channels;
@@ -1059,7 +1053,7 @@ bool StemSeparator::separateTrack(const std::string& trackPath,
         };
         const char* outNames[1] = {g_cachedOrt.outputName.c_str()};
 
-        const bool ok = runNormalizedOverlapAdd(
+        const bool ok = StemSeparator::runNormalizedOverlapAdd(
             stereo44, segLen, numStems, opts,
             [&](const float* inPlanar, size_t curSegLen, float* outPlanar, size_t curStems, size_t cIdx, size_t cTotal) -> bool {
                 if (progress) {
@@ -1120,13 +1114,12 @@ bool StemSeparator::separateTrack(const std::string& trackPath,
         if (!ok) return false;
     }
 
-    // 3. Atomic lossless 24-bit FLAC write into temp dir -> rename to cache hash dir
+    // 3. Atomic lossless 24-bit FLAC write into temp dir -> rename to outDir
     if (progress) progress(0.92, "[" + providerLabel + "] Encoding lossless FLAC stems...");
-    const std::string hash = trackCacheHash(trackPath);
-    const std::string outDir = cacheRoot + "/" + hash;
-    const std::string tmpDir = cacheRoot + "/.tmp_" + hash + "_" + std::to_string(g_tmpCounter.fetch_add(1));
-
+    const fs::path outP(outDir);
     std::error_code ec;
+    fs::create_directories(outP.parent_path(), ec);
+    const std::string tmpDir = (outP.parent_path() / (".tmp_" + outP.filename().string() + "_" + std::to_string(g_tmpCounter.fetch_add(1)))).string();
     fs::remove_all(tmpDir, ec);
     fs::create_directories(tmpDir, ec);
 
@@ -1138,7 +1131,7 @@ bool StemSeparator::separateTrack(const std::string& trackPath,
         {2, tmpDir + "/other.flac"}
     }};
     for (const auto& [idx, path] : mapping) {
-        if (!writeFlacStereo24(path, stemsAcc[idx].data(), totalFrames, kModelRate, error)) {
+        if (!StemSeparator::writeFlacStereo24(path, stemsAcc[idx].data(), totalFrames, kModelRate, error)) {
             fs::remove_all(tmpDir, ec);
             return false;
         }
@@ -1153,9 +1146,55 @@ bool StemSeparator::separateTrack(const std::string& trackPath,
         return false;
     }
 
-    enforceCacheLimit(cacheRoot, maxCacheBytes);
     outStems = {outDir + "/vocals.flac", outDir + "/drums.flac", outDir + "/bass.flac", outDir + "/other.flac"};
     if (progress) progress(1.0, "[" + providerLabel + "] Complete");
+    return true;
+}
+} // namespace
+
+bool StemSeparator::separateSegment(const std::string& trackPath,
+                                    double startSec,
+                                    double durationSec,
+                                    const std::string& moduleDir,
+                                    const std::string& outDir,
+                                    const SeparationOptions& opts,
+                                    StemSet& outStems,
+                                    std::atomic<bool>& cancel,
+                                    std::string* error) {
+    if (trackPath.empty() || outDir.empty() || durationSec <= 0.5 || startSec < 0.0) {
+        if (error) *error = "Invalid segment separation parameters.";
+        return false;
+    }
+    StemSet existing{outDir + "/vocals.flac", outDir + "/drums.flac", outDir + "/bass.flac", outDir + "/other.flac"};
+    if (existing.complete()) {
+        outStems = std::move(existing);
+        return true;
+    }
+    return runSeparateWindow(trackPath, startSec, startSec + durationSec, moduleDir, outDir, opts, outStems, nullptr, cancel, error);
+}
+
+bool StemSeparator::separateTrack(const std::string& trackPath,
+                                  const std::string& moduleDir,
+                                  const std::string& cacheRoot,
+                                  int64_t maxCacheBytes,
+                                  const SeparationOptions& opts,
+                                  StemSet& outStems,
+                                  const std::function<void(double, const std::string&)>& progress,
+                                  std::atomic<bool>& cancel,
+                                  std::string* error) {
+    // Return immediately if stems are already cached.
+    StemSet cached = cachedStemsForTrack(trackPath, cacheRoot);
+    if (cached.complete()) {
+        outStems = cached;
+        if (progress) progress(1.0, "Loaded from stem cache");
+        return true;
+    }
+
+    const std::string outDir = cacheRoot + "/" + trackCacheHash(trackPath);
+    if (!runSeparateWindow(trackPath, 0.0, 0.0, moduleDir, outDir, opts, outStems, progress, cancel, error)) {
+        return false;
+    }
+    enforceCacheLimit(cacheRoot, maxCacheBytes);
     return true;
 }
 

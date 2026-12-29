@@ -141,6 +141,53 @@ QueuePanelWidget::QueuePanelWidget(QWidget* parent)
     qHeader->addWidget(rmBtn);
     qLay->addLayout(qHeader);
 
+    // Compact Playlist Stem Auto-Mix control strip
+    auto* amRow = new QHBoxLayout();
+    amRow->setSpacing(4);
+    autoMixBtn_ = new QPushButton("Auto-Mix");
+    autoMixBtn_->setObjectName("stripBtn");
+    autoMixBtn_->setCheckable(true);
+    autoMixBtn_->setFixedSize(64, 24);
+    autoMixBtn_->setStyleSheet("QPushButton { padding: 0px 4px; font-size: 11px; }");
+    autoMixBtn_->setToolTip("Beat- and key-matched stem transitions between queue tracks");
+
+    autoMixStyleCombo_ = new QComboBox();
+    autoMixStyleCombo_->setFixedHeight(24);
+    autoMixStyleCombo_->setStyleSheet("QComboBox { padding: 0px 6px; font-size: 11px; }");
+    autoMixStyleCombo_->addItem("Vocal→Inst", 0);
+    autoMixStyleCombo_->addItem("Bass Swap", 1);
+    autoMixStyleCombo_->addItem("Smooth", 2);
+    autoMixStyleCombo_->addItem("Beat Fade", 3);
+
+    autoMixDurCombo_ = new QComboBox();
+    autoMixDurCombo_->setFixedSize(62, 24);
+    autoMixDurCombo_->setStyleSheet("QComboBox { padding: 0px 6px; font-size: 11px; }");
+    autoMixDurCombo_->addItem("8s", 8.0);
+    autoMixDurCombo_->addItem("10s", 10.0);
+    autoMixDurCombo_->addItem("12s", 12.0);
+    autoMixDurCombo_->addItem("16s", 16.0);
+    autoMixDurCombo_->setCurrentIndex(1);
+
+    auto emitAm = [this]() {
+        if (updatingAutoMix_) return;
+        emit autoMixConfigChanged(autoMixBtn_->isChecked(),
+                                  autoMixStyleCombo_->currentData().toInt(),
+                                  autoMixDurCombo_->currentData().toDouble());
+    };
+    connect(autoMixBtn_, &QPushButton::toggled, this, emitAm);
+    connect(autoMixStyleCombo_, qOverload<int>(&QComboBox::currentIndexChanged), this, emitAm);
+    connect(autoMixDurCombo_, qOverload<int>(&QComboBox::currentIndexChanged), this, emitAm);
+
+    amRow->addWidget(autoMixBtn_);
+    amRow->addWidget(autoMixStyleCombo_, 1);
+    amRow->addWidget(autoMixDurCombo_);
+    qLay->addLayout(amRow);
+
+    autoMixStatusLabel_ = new QLabel();
+    autoMixStatusLabel_->setObjectName("mono");
+    autoMixStatusLabel_->hide();
+    qLay->addWidget(autoMixStatusLabel_);
+
     queueList_ = new QListWidget();
     queueList_->setVerticalScrollMode(QAbstractItemView::ScrollPerPixel);
     queueList_->setAcceptDrops(true);
@@ -261,6 +308,40 @@ void QueuePanelWidget::setLyrics(const LyricsDocument& doc, const QString& track
 
 void QueuePanelWidget::updateLyricPosition(double posSec) {
     if (lyricsWidget_) lyricsWidget_->updatePosition(posSec);
+}
+
+void QueuePanelWidget::setAutoMixState(bool enabled, int style, double durSec) {
+    updatingAutoMix_ = true;
+    if (autoMixBtn_) autoMixBtn_->setChecked(enabled);
+    if (autoMixStyleCombo_) {
+        const int idx = autoMixStyleCombo_->findData(std::clamp(style, 0, 3));
+        if (idx >= 0) autoMixStyleCombo_->setCurrentIndex(idx);
+    }
+    if (autoMixDurCombo_) {
+        int best = 1;
+        double bestDiff = 999.0;
+        for (int i = 0; i < autoMixDurCombo_->count(); ++i) {
+            const double d = std::abs(autoMixDurCombo_->itemData(i).toDouble() - durSec);
+            if (d < bestDiff) { bestDiff = d; best = i; }
+        }
+        autoMixDurCombo_->setCurrentIndex(best);
+    }
+    if (!enabled && autoMixStatusLabel_) autoMixStatusLabel_->hide();
+    updatingAutoMix_ = false;
+}
+
+void QueuePanelWidget::setAutoMixStatus(const QString& text, bool active) {
+    if (!autoMixStatusLabel_) return;
+    if (text.isEmpty()) {
+        autoMixStatusLabel_->hide();
+        return;
+    }
+    const QFontMetrics fm(autoMixStatusLabel_->font());
+    autoMixStatusLabel_->setText(fm.elidedText(text, Qt::ElideRight, std::max(120, width() - 36)));
+    autoMixStatusLabel_->setStyleSheet(active
+        ? QString("color: %1;").arg(themePalette().accent.name())
+        : QString());
+    autoMixStatusLabel_->show();
 }
 
 void QueuePanelWidget::refreshTheme() {

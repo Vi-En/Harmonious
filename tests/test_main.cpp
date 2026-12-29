@@ -25,6 +25,7 @@
 #include "harmonious/library/LibraryDatabase.h"
 #include "harmonious/library/LyricsParser.h"
 #include "harmonious/library/TrackMetadata.h"
+#include "harmonious/remix/AutoMixEngine.h"
 #include "harmonious/remix/BpmKeyAnalyzer.h"
 #include "harmonious/remix/RemixEngine.h"
 #include "harmonious/remix/StemSeparator.h"
@@ -1712,6 +1713,189 @@ void testOpusR128TagsAndQueueSqlitePersistence() {
     std::cout << "  PASS\n";
 }
 
+void testHarmonicCompatibilityScoring() {
+    std::cout << "[TEST] HarmonicCompatibilityScoring\n";
+    // Same key (C Major=0) & identical BPM -> Perfect Match
+    const auto perf = AutoMixTransition::scoreCompatibility(122.0, 0, 122.0, 0);
+    CHECK_MSG(perf.score >= 95.0 && perf.camelotSteps == 0 && perf.reason == "Perfect Match",
+              "perf=" + std::to_string(perf.score) + " reason=" + perf.reason);
+
+    // Relative Major/Minor (C Major=0 [8B], A Minor=21 [8A]) + half-time BPM (120 vs 60) -> harmonic & ratio=1.0
+    const auto rel = AutoMixTransition::scoreCompatibility(120.0, 0, 60.0, 21);
+    CHECK_MSG(rel.camelotSteps == 0 && std::abs(rel.normalizedBpmRatio - 1.0) < 0.01 && rel.score >= 95.0,
+              "rel=" + std::to_string(rel.score) + " ratio=" + std::to_string(rel.normalizedBpmRatio));
+
+    // Distant key (C Major=0 [8B], F# Major=6 [2B]) & far BPM -> lower score
+    const auto clash = AutoMixTransition::scoreCompatibility(90.0, 0, 145.0, 6);
+    CHECK_MSG(clash.score < 40.0 && clash.camelotSteps == 6,
+              "clash=" + std::to_string(clash.score) + " steps=" + std::to_string(clash.camelotSteps));
+
+    // Beat-grid transition start & entry offset bounds
+    const double startA = AutoMixTransition::computeTransitionStartA(180.0, 0.25, 120.0, 10.0);
+    CHECK(startA >= 63.0 && startA <= 178.0);
+    const double entryB = AutoMixTransition::computeEntryOffsetB(180.0, 0.32, 120.0);
+    CHECK(std::abs(entryB - 0.32) < 0.001);
+    std::cout << "  PASS\n";
+}
+
+void testAutoMixTransitionStemAndFallbackModes() {
+    std::cout << "[TEST] AutoMixTransitionStemAndFallbackModes\n";
+    const fs::path tmpDir = "/tmp/harmonious_automix_test";
+    std::error_code ec;
+    fs::remove_all(tmpDir, ec);
+    fs::create_directories(tmpDir, ec);
+
+    // Track A = 44.1 kHz, Track B = 48 kHz (tests mismatched sample-rate mixing!)
+    auto makeTone = [](const std::string& p, uint32_t rate, double freq, double dur) {
+        std::vector<double> s(static_cast<size_t>(rate * dur) * 2);
+        for (size_t i = 0; i < static_cast<size_t>(rate * dur); ++i) {
+            const double v = 0.28 * std::sin(2.0 * kPi * freq * static_cast<double>(i) / rate);
+            s[i * 2] = s[i * 2 + 1] = v;
+        }
+        return StemSeparator::writeFlacStereo24(p, s.data(), s.size() / 2, rate, nullptr);
+    };
+
+    const std::string aVoc = (tmpDir / "a_voc.flac").string();
+    const std::string aDr  = (tmpDir / "a_dr.flac").string();
+    const std::string aBs  = (tmpDir / "a_bs.flac").string();
+    const std::string aOth = (tmpDir / "a_oth.flac").string();
+    const std::string bVoc = (tmpDir / "b_voc.flac").string();
+    const std::string bDr  = (tmpDir / "b_dr.flac").string();
+    const std::string bBs  = (tmpDir / "b_bs.flac").string();
+    const std::string bOth = (tmpDir / "b_oth.flac").string();
+    CHECK(makeTone(aVoc, 44100, 440.0, 2.5));
+    CHECK(makeTone(aDr,  44100, 120.0, 2.5));
+    CHECK(makeTone(aBs,  44100, 80.0,  2.5));
+    CHECK(makeTone(aOth, 44100, 660.0, 2.5));
+    CHECK(makeTone(bVoc, 48000, 523.25, 2.5));
+    CHECK(makeTone(bDr,  48000, 130.0,  2.5));
+    CHECK(makeTone(bBs,  48000, 90.0,   2.5));
+    CHECK(makeTone(bOth, 48000, 783.99, 2.5));
+
+    // Test all 4 styles in Stem mode
+    for (AutoMixStyle st : {AutoMixStyle::VocalOverInst, AutoMixStyle::BassSwap,
+                            AutoMixStyle::SmoothBlend, AutoMixStyle::BeatFade}) {
+        AutoMixSpec spec;
+        spec.enabled = true;
+        spec.style = st;
+        spec.durationSec = 2.0;
+        spec.bpmA = 120.0; spec.bpmB = 120.0;
+        spec.stemsA = {aVoc, aDr, aBs, aOth};
+        spec.stemsB = {bVoc, bDr, bBs, bOth};
+        AutoMixTransition tr;
+        CHECK(tr.begin(spec, 44100, 2, aVoc, 0.0, 0.0, 0.0, bVoc, 0.0, 0.0));
+        if (st != AutoMixStyle::BeatFade) CHECK(tr.isStemMode());
+        else CHECK(!tr.isStemMode());
+
+        std::vector<double> out(1024 * 2);
+        double prog = 0.0, maxAbs = 0.0;
+        size_t total = 0;
+        while (prog < 1.0) {
+            const size_t n = tr.process(out.data(), 1024, prog);
+            if (n == 0) break;
+            total += n;
+            for (size_t i = 0; i < n * 2; ++i) {
+                CHECK(std::isfinite(out[i]));
+                maxAbs = std::max(maxAbs, std::abs(out[i]));
+            }
+        }
+        CHECK_MSG(total >= 80000, "total=" + std::to_string(total));
+        CHECK_MSG(maxAbs > 0.1 && maxAbs <= 1.001, "maxAbs=" + std::to_string(maxAbs));
+        CHECK_MSG(tr.consumedBSeconds() > 1.8 && tr.consumedBSeconds() < 2.2,
+                  "consumedB=" + std::to_string(tr.consumedBSeconds()));
+    }
+
+    // Pure DSP fallback mode (no stems, Linkwitz-Riley 250 Hz bass swap)
+    {
+        AutoMixSpec spec;
+        spec.enabled = true;
+        spec.style = AutoMixStyle::BassSwap;
+        spec.durationSec = 2.0;
+        AutoMixTransition tr;
+        CHECK(tr.begin(spec, 44100, 2, aBs, 0.0, 0.0, 0.0, bOth, 0.0, 0.0));
+        CHECK(!tr.isStemMode());
+        std::vector<double> out(1024 * 2);
+        double prog = 0.0;
+        const size_t n = tr.process(out.data(), 1024, prog);
+        CHECK(n == 1024 && prog > 0.0 && prog < 0.05);
+    }
+
+    fs::remove_all(tmpDir, ec);
+    std::cout << "  PASS\n";
+}
+
+void testAutoMixPlaybackEngineIntegration() {
+    std::cout << "[TEST] AutoMixPlaybackEngineIntegration\n";
+    const fs::path tmpDir = "/tmp/harmonious_automix_eng_test";
+    std::error_code ec;
+    fs::remove_all(tmpDir, ec);
+    fs::create_directories(tmpDir, ec);
+
+    const std::string f1 = (tmpDir / "am1.flac").string();
+    const std::string f2 = (tmpDir / "am2.flac").string();
+    CHECK(std::system(("ffmpeg -y -loglevel error -f lavfi -i \"sine=frequency=440:duration=2.8:sample_rate=44100\" -ac 2 -sample_fmt s16 \"" + f1 + "\"").c_str()) == 0);
+    CHECK(std::system(("ffmpeg -y -loglevel error -f lavfi -i \"sine=frequency=660:duration=2.8:sample_rate=44100\" -ac 2 -sample_fmt s16 \"" + f2 + "\"").c_str()) == 0);
+
+    PlaybackEngine eng;
+    DspConfig cfg;
+    cfg.bitPerfectMode = false;
+    eng.setDspConfig(cfg);
+    eng.setCustomOutput(std::make_unique<NullOutput>(false), "null-automix");
+
+    std::atomic<int> started{0};
+    std::atomic<bool> sawActive{false};
+    std::atomic<bool> ended{false};
+    eng.onTrackStarted = [&](const std::string&) { started.fetch_add(1); };
+    eng.onTrackEnded = [&]() { ended.store(true); };
+
+    CHECK(eng.playFile(f1));
+    AutoMixSpec spec;
+    spec.enabled = true;
+    spec.style = AutoMixStyle::BassSwap;
+    spec.durationSec = 2.0;
+    spec.transitionStartA = 0.8;
+    spec.entryOffsetB = 0.0;
+    CHECK(eng.queueNextAutoMix(f2, {}, 0.0, 0.0, spec));
+
+    for (int i = 0; i < 6000 && !ended.load(); ++i) {
+        if (eng.stateSnapshot().autoMixActive) sawActive.store(true);
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    eng.stop();
+    CHECK_MSG(started.load() == 2, "started=" + std::to_string(started.load()));
+    CHECK_MSG(sawActive.load(), "Expected autoMixActive during transition");
+    // 0.8s (A) + 2.0s (overlap) + 0.8s (remaining B) = ~3.6s * 44100 = ~158760 frames (less than 5.6s sum!)
+    const uint64_t frames = eng.totalOutputFrames();
+    CHECK_MSG(frames > 110000 && frames < 210000, "frames=" + std::to_string(frames));
+
+    fs::remove_all(tmpDir, ec);
+    std::cout << "  PASS\n";
+}
+
+void testStemSeparatorSegmentWindow() {
+    std::cout << "[TEST] StemSeparatorSegmentWindow\n";
+    StemSet out;
+    std::atomic<bool> cancel{false};
+    std::string err;
+    // Reject invalid parameters cleanly without touching filesystem
+    CHECK(!StemSeparator::separateSegment("", 0.0, 10.0, "/nonexistent", "/tmp/x", {}, out, cancel, &err));
+    CHECK(!StemSeparator::separateSegment("/tmp/a.flac", -1.0, 10.0, "/nonexistent", "/tmp/x", {}, out, cancel, &err));
+    CHECK(!StemSeparator::separateSegment("/tmp/a.flac", 0.0, 0.2, "/nonexistent", "/tmp/x", {}, out, cancel, &err));
+
+    // Reuse already-complete cached segment directory immediately (zero ONNX module needed!)
+    const fs::path segDir = "/tmp/harmonious_seg_reuse_test";
+    std::error_code ec;
+    fs::remove_all(segDir, ec);
+    fs::create_directories(segDir, ec);
+    for (const char* nm : {"vocals.flac", "drums.flac", "bass.flac", "other.flac"}) {
+        std::ofstream(segDir / nm, std::ios::binary) << "stub";
+    }
+    CHECK(StemSeparator::separateSegment("/tmp/unused.flac", 0.0, 10.0, "/nonexistent", segDir.string(), {}, out, cancel, &err));
+    CHECK(out.complete());
+    fs::remove_all(segDir, ec);
+    std::cout << "  PASS\n";
+}
+
 int main() {
     std::cout << "=== Harmonious Engine Test Suite ===\n";
     testSpscRingBuffer();
@@ -1748,6 +1932,10 @@ int main() {
     testCalibrationClickFreeSwitchingAndNoDoubleHarman();
     testRemixSubBpmDownbeatAndStretchedSeek();
     testOpusR128TagsAndQueueSqlitePersistence();
+    testHarmonicCompatibilityScoring();
+    testAutoMixTransitionStemAndFallbackModes();
+    testAutoMixPlaybackEngineIntegration();
+    testStemSeparatorSegmentWindow();
 
     if (g_failed == 0) {
         std::cout << "\nALL TESTS PASSED.\n";

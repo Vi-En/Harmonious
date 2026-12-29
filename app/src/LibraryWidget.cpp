@@ -668,6 +668,9 @@ void LibraryWidget::attachTrackContextMenu(QTableView* view, TrackTableModel* mo
         QAction* playAct = menu.addAction("Play Now");
         QAction* nextAct = menu.addAction("Play Next");
         QAction* queueAct = menu.addAction("Add to Queue");
+        QMenu* mashMenu = menu.addMenu("Open in Quick Mashup");
+        QAction* mashVocAct = mashMenu->addAction("As Vocals (Deck A)");
+        QAction* mashInstAct = mashMenu->addAction("As Instrumental (Deck B)");
         menu.addSeparator();
         QAction* favAct = menu.addAction(tr.favorite ? "Remove from Favorites" : "Add to Favorites");
         std::vector<TrackRecord> selectedTracks;
@@ -704,6 +707,8 @@ void LibraryWidget::attachTrackContextMenu(QTableView* view, TrackTableModel* mo
         if (chosen == playAct) emit playTracksRequested(model->tracks(), idx.row());
         else if (chosen == nextAct) emit playNextRequested(tr);
         else if (chosen == queueAct) emit enqueueTracksRequested(selectedTracks.empty() ? std::vector<TrackRecord>{tr} : selectedTracks);
+        else if (chosen == mashVocAct) emit openInMashupRequested(tr, true);
+        else if (chosen == mashInstAct) emit openInMashupRequested(tr, false);
         else if (chosen == favAct && db_ && tr.id > 0) {
             db_->setFavorite(tr.id, !tr.favorite);
             model->setFavoriteAt(idx.row(), !tr.favorite);

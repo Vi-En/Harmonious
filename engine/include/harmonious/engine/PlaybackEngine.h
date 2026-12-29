@@ -6,6 +6,7 @@
 #include "harmonious/dsp/DspConfig.h"
 #include "harmonious/dsp/DspPipeline.h"
 #include "harmonious/output/AudioOutput.h"
+#include "harmonious/remix/AutoMixEngine.h"
 
 #include <atomic>
 #include <condition_variable>
@@ -36,6 +37,8 @@ struct PlaybackStateSnapshot {
     std::string outputBackend;
     std::string outputDevice;
     double latencyMs = 0.0;
+    bool autoMixActive = false;
+    double autoMixProgress = 0.0;
 };
 
 class PlaybackEngine {
@@ -61,6 +64,11 @@ public:
                           const TrackReplayGainInfo& rg = {},
                           double startSec = 0.0,
                           double endSec = 0.0);
+    bool queueNextAutoMix(const std::string& path,
+                          const TrackReplayGainInfo& rg,
+                          double startSec,
+                          double endSec,
+                          const AutoMixSpec& spec);
     void play();
     void pause();
     void togglePlayPause();
@@ -148,6 +156,7 @@ private:
     TrackReplayGainInfo pendingNextRg_{};
     double pendingNextStartSec_ = 0.0;
     double pendingNextEndSec_ = 0.0;
+    AutoMixSpec pendingAutoMix_{};
 
     // Optional live custom source (used by RemixEngine)
     bool usingCustomSource_ = false;
@@ -204,6 +213,8 @@ private:
     std::atomic<double> currentPosSec_{0.0};
     std::atomic<bool> bitPerfectActive_{false};
     std::atomic<bool> hwVolumeActive_{false};
+    std::atomic<bool> autoMixActive_{false};
+    std::atomic<double> autoMixProgress_{0.0};
     std::atomic<double> latencyMs_{0.0};
     SignalPathSnapshot lastSignalPath_{};
     ConvolverInfo lastConvolverInfo_{};

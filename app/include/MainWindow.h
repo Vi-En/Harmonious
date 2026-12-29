@@ -82,6 +82,9 @@ private:
     int computeNextIndex() const;
     int computePrevIndex() const;
     void queueNextForGapless();
+    void prepareNextAutoMix();
+    void cancelAutoMixPrep();
+    void syncAutoMixUi();
     void updateNowPlayingUi(const TrackRecord& rec);
     void loadWaveformAsync(const TrackRecord& rec);
     void refreshBookmarkMarkers();
@@ -165,6 +168,10 @@ private:
     std::string lastDisplayedKey_;
     std::atomic<uint64_t> waveformReqGen_{0};
     std::atomic<uint64_t> metaReqGen_{0};
+    std::atomic<uint64_t> autoMixPrepGen_{0};
+    std::shared_ptr<std::atomic<bool>> autoMixCancel_ = std::make_shared<std::atomic<bool>>(false);
+    int preparedAutoMixNextIdx_ = -1;
+    bool autoMixPreparedForCurrent_ = false;
     bool scanning_ = false;
     int activeNav_ = 0;
 

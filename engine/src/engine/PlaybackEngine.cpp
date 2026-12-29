@@ -152,6 +152,7 @@ bool PlaybackEngine::playFile(const std::string& path,
         std::lock_guard<std::mutex> lock(nextMutex_);
         hasPendingNext_ = false;
         pendingNextPath_.clear();
+        pendingAutoMix_ = {};
         usingCustomSource_ = false;
         customReadFn_ = nullptr;
         customSeekFn_ = nullptr;
@@ -187,6 +188,8 @@ bool PlaybackEngine::playFile(const std::string& path,
     outputReopenRequested_.store(false, std::memory_order_release);
     currentPosSec_.store(0.0, std::memory_order_relaxed);
     totalOutputFrames_.store(0, std::memory_order_relaxed);
+    autoMixActive_.store(false, std::memory_order_relaxed);
+    autoMixProgress_.store(0.0, std::memory_order_relaxed);
 
     {
         std::lock_guard<std::mutex> lock(nextMutex_);
@@ -264,12 +267,21 @@ bool PlaybackEngine::queueNextGapless(const std::string& path,
                                       const TrackReplayGainInfo& rg,
                                       double startSec,
                                       double endSec) {
+    return queueNextAutoMix(path, rg, startSec, endSec, AutoMixSpec{});
+}
+
+bool PlaybackEngine::queueNextAutoMix(const std::string& path,
+                                      const TrackReplayGainInfo& rg,
+                                      double startSec,
+                                      double endSec,
+                                      const AutoMixSpec& spec) {
     if (path.empty()) return false;
     std::lock_guard<std::mutex> lock(nextMutex_);
     pendingNextPath_ = path;
     pendingNextRg_ = rg;
     pendingNextStartSec_ = startSec;
     pendingNextEndSec_ = endSec;
+    pendingAutoMix_ = spec;
     hasPendingNext_ = true;
     controlCv_.notify_all();
     return true;
@@ -359,6 +371,8 @@ PlaybackStateSnapshot PlaybackEngine::stateSnapshot() const {
         snap.outputBackend = backendName_;
         snap.outputDevice = deviceId_;
     }
+    snap.autoMixActive = autoMixActive_.load(std::memory_order_relaxed);
+    snap.autoMixProgress = autoMixProgress_.load(std::memory_order_relaxed);
     return snap;
 }
 
@@ -624,9 +638,16 @@ void PlaybackEngine::decodeLoop() {
     std::unique_ptr<AudioDecoder> decB;
     uint64_t decASegId = 0;
     TrackSegment decBMeta{};
+    std::string decAPath;
+    double decAStartSec = 0.0, decAEndSec = 0.0;
     bool xfadeActive = false;
     uint64_t xfadePos = 0;
     uint64_t xfadeTotal = 0;
+    AutoMixTransition autoMix;
+    double autoMixEntryB = 0.0;
+    TrackSegment autoMixBMeta{};
+    std::string autoMixBPath;
+    double autoMixBStartSec = 0.0, autoMixBEndSec = 0.0;
 
     constexpr size_t kChunkFrames = 2048;
     std::vector<double> bufA;
@@ -685,11 +706,14 @@ void PlaybackEngine::decodeLoop() {
             const double target = seekTargetSec_.load(std::memory_order_acquire);
             seenEpoch = reqEpoch;
 
-            // Cancel any in-flight crossfade decoder
+            // Cancel any in-flight crossfade or AutoMix transition
             decB.reset();
             xfadeActive = false;
             xfadePos = 0;
             xfadeTotal = 0;
+            autoMix.reset();
+            autoMixActive_.store(false, std::memory_order_relaxed);
+            autoMixProgress_.store(0.0, std::memory_order_relaxed);
 
             TrackSegment activeMeta{};
             uint64_t activeId = 0;
@@ -758,6 +782,9 @@ void PlaybackEngine::decodeLoop() {
                 if (!nextPath.empty()) {
                     TrackSegment newSeg;
                     if (openDecoder(decA, nextPath, nextRg, nextStart, nextEnd, newSeg)) {
+                        decAPath = newSeg.path;
+                        decAStartSec = newSeg.startSec;
+                        decAEndSec = newSeg.endSec;
                         decASegId = pushSegmentMeta(std::move(newSeg));
                         bufA.resize(kChunkFrames * decA->format().channels);
                         decodeEof_.store(false, std::memory_order_release);
@@ -787,18 +814,106 @@ void PlaybackEngine::decodeLoop() {
             continue;
         }
 
+        // Active Playlist Stem/DSP Auto-Mix transition streaming into pcmRing_
+        if (autoMix.isActive()) {
+            double prog = 0.0;
+            const size_t mixFrames = autoMix.process(bufA.data(), kChunkFrames, prog);
+            autoMixProgress_.store(prog, std::memory_order_relaxed);
+            if (mixFrames > 0) {
+                pcmRing_.push(bufA.data(), mixFrames * ch);
+                std::lock_guard<std::mutex> lock(segMutex_);
+                decodeFrameCursor_ += mixFrames;
+            }
+            if (mixFrames == 0 || prog >= 1.0) {
+                const double resumeB = autoMixEntryB + autoMix.consumedBSeconds();
+                autoMix.reset();
+                autoMixActive_.store(false, std::memory_order_relaxed);
+                autoMixProgress_.store(0.0, std::memory_order_relaxed);
+                {
+                    std::lock_guard<std::mutex> lock(segMutex_);
+                    if (!segments_.empty()) segments_.back().endSampleFrame = decodeFrameCursor_;
+                }
+                decA->close();
+                decA.reset();
+                TrackSegment handoff;
+                if (openDecoder(decA, autoMixBPath, autoMixBMeta.rg, autoMixBStartSec, autoMixBEndSec, handoff)) {
+                    if (resumeB > 0.05 && resumeB < decA->durationSeconds()) {
+                        decA->seekSeconds(resumeB);
+                    }
+                    decAPath = handoff.path;
+                    decAStartSec = handoff.startSec;
+                    decAEndSec = handoff.endSec;
+                    decASegId = pushSegmentMeta(std::move(handoff));
+                    bufA.resize(kChunkFrames * decA->format().channels);
+                }
+            }
+            continue;
+        }
+
         const DspConfig liveCfg = dspConfig();
         const double xfadeSec = (!bitPerfectActive_.load(std::memory_order_relaxed) && liveCfg.crossfadeSec > 0.01)
             ? liveCfg.crossfadeSec : 0.0;
 
-        // Preload request: fire once per segmentId (~4s or crossfadeSec+2s before EOF)
+        double pendingAmDur = 0.0;
+        {
+            std::lock_guard<std::mutex> lock(nextMutex_);
+            if (hasPendingNext_ && pendingAutoMix_.enabled) pendingAmDur = pendingAutoMix_.durationSec;
+        }
+
+        // Preload request: fire once per segmentId (~4s, xfade+2s, or automix+4s before EOF)
         const double dur = decA->durationSeconds();
-        const double preloadLead = std::max(4.0, xfadeSec + 2.0);
+        const double preloadLead = std::max({4.0, xfadeSec + 2.0, pendingAmDur > 0.0 ? (pendingAmDur + 4.0) : 0.0});
         if (dur > 0.0 && needNextFiredForSegId_.load(std::memory_order_relaxed) != decASegId) {
             const double remain = dur - decA->currentSeconds();
             if (remain <= preloadLead) {
                 needNextFiredForSegId_.store(decASegId, std::memory_order_release);
                 if (onNeedNextTrack) onNeedNextTrack();
+            }
+        }
+
+        // Trigger Playlist Stem/DSP Auto-Mix when queued and not in Bit-Perfect mode
+        if (!bitPerfectActive_.load(std::memory_order_relaxed) && !xfadeActive && pendingAmDur > 0.0 && dur > 1.5) {
+            std::string nextPath;
+            TrackReplayGainInfo nextRg;
+            double nextStart = 0.0, nextEnd = 0.0;
+            AutoMixSpec spec;
+            bool haveAm = false;
+            {
+                std::lock_guard<std::mutex> lock(nextMutex_);
+                if (hasPendingNext_ && pendingAutoMix_.enabled) {
+                    nextPath = pendingNextPath_;
+                    nextRg = pendingNextRg_;
+                    nextStart = pendingNextStartSec_;
+                    nextEnd = pendingNextEndSec_;
+                    spec = pendingAutoMix_;
+                    haveAm = true;
+                }
+            }
+            if (haveAm) {
+                const double startA = (spec.transitionStartA >= 0.0)
+                    ? spec.transitionStartA
+                    : AutoMixTransition::computeTransitionStartA(dur, spec.firstBeatA, spec.bpmA, spec.durationSec);
+                if (decA->currentSeconds() >= startA) {
+                    {
+                        std::lock_guard<std::mutex> lock(nextMutex_);
+                        hasPendingNext_ = false;
+                        pendingNextPath_.clear();
+                        pendingAutoMix_ = {};
+                    }
+                    autoMixEntryB = std::max(0.0, spec.entryOffsetB);
+                    autoMixBPath = nextPath;
+                    autoMixBStartSec = nextStart;
+                    autoMixBEndSec = nextEnd;
+                    autoMixBMeta = {};
+                    autoMixBMeta.rg = nextRg;
+                    if (autoMix.begin(spec, decA->format().sampleRate, ch,
+                                      decAPath, decAStartSec, decAEndSec, decA->currentSeconds(),
+                                      nextPath, nextStart, nextEnd)) {
+                        autoMixActive_.store(true, std::memory_order_relaxed);
+                        autoMixProgress_.store(0.0, std::memory_order_relaxed);
+                        continue;
+                    }
+                }
             }
         }
 
@@ -913,6 +1028,9 @@ void PlaybackEngine::decodeLoop() {
 
     if (decA) decA->close();
     if (decB) decB->close();
+    autoMix.reset();
+    autoMixActive_.store(false, std::memory_order_relaxed);
+    autoMixProgress_.store(0.0, std::memory_order_relaxed);
 }
 
 void PlaybackEngine::outputLoop() {

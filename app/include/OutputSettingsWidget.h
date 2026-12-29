@@ -33,6 +33,7 @@ public:
     void setStemCacheLimitGb(int gb);
     void setUseDiscreteGpu(bool on);
     void setCloseToTray(bool on);
+    void setAutoMixSettings(bool enabled, int style, double durationSec, bool useStems);
     void setDevicePresetBindings(const QMap<QString, QString>& bindings);
     void refreshPresetBindingsUi();
     void refreshDevices();
@@ -50,6 +51,7 @@ signals:
     void stemCacheLimitChanged(int gb);
     void discreteGpuChanged(bool on);
     void closeToTrayChanged(bool on);
+    void autoMixSettingsChanged(bool enabled, int style, double durationSec, bool useStems);
     void devicePresetBindingChanged(const QString& deviceId, const QString& presetName);
     void rescanLibraryRequested();
     void scanLoudnessRequested();
@@ -97,6 +99,10 @@ private:
     TactileToggleWidget* gpuToggle_ = nullptr;
     QLabel* gpuStatusLabel_ = nullptr;
     TactileToggleWidget* closeToTrayTog_ = nullptr;
+    TactileToggleWidget* autoMixTog_ = nullptr;
+    QComboBox* autoMixStyleCombo_ = nullptr;
+    QComboBox* autoMixDurCombo_ = nullptr;
+    TactileToggleWidget* autoMixStemsTog_ = nullptr;
     bool refreshingDevices_ = false;
 };
 

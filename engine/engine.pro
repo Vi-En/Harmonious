@@ -50,6 +50,7 @@ HEADERS += \
     include/harmonious/remix/BpmKeyAnalyzer.h \
     include/harmonious/remix/StemSeparator.h \
     include/harmonious/remix/RemixEngine.h \
+    include/harmonious/remix/AutoMixEngine.h \
     src/output/pipewire_bridge.h
 
 SOURCES += \
@@ -85,4 +86,5 @@ SOURCES += \
     src/library/LibraryDatabase.cpp \
     src/remix/BpmKeyAnalyzer.cpp \
     src/remix/StemSeparator.cpp \
-    src/remix/RemixEngine.cpp
+    src/remix/RemixEngine.cpp \
+    src/remix/AutoMixEngine.cpp

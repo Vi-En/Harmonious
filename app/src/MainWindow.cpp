@@ -22,6 +22,8 @@
 #include "harmonious/decode/WaveformGenerator.h"
 #include "harmonious/library/CueSheetParser.h"
 #include "harmonious/library/LyricsParser.h"
+#include "harmonious/remix/AutoMixEngine.h"
+#include "harmonious/remix/BpmKeyAnalyzer.h"
 #include "harmonious/remix/StemSeparator.h"
 
 #include <QApplication>
@@ -267,6 +269,14 @@ MainWindow::MainWindow(QWidget* parent)
             if (queuePanel_->isVisible() && queuePanel_->width() > 4) {
                 queuePanel_->setMeterSnapshot(meter);
                 queuePanel_->updateLyricPosition(snap.positionSec);
+                if (snap.autoMixActive) {
+                    const int nextIdx = computeNextIndex();
+                    const QString nTitle = (nextIdx >= 0 && nextIdx < static_cast<int>(queue_.size()))
+                        ? QString::fromStdString(queue_[nextIdx].displayTitle()) : QString("next track");
+                    queuePanel_->setAutoMixStatus(
+                        QString("Mixing into %1 (%2%)").arg(nTitle).arg(static_cast<int>(snap.autoMixProgress * 100.0)),
+                        true);
+                }
             }
             if (focusLyricsOverlay_->isVisible() && focusLyricsWidget_) {
                 focusLyricsWidget_->updatePosition(snap.positionSec);
@@ -484,6 +494,8 @@ void MainWindow::buildUi() {
     settingsWidget_->setStemCacheLimitGb(settings_.stemCacheLimitGb);
     settingsWidget_->setUseDiscreteGpu(settings_.useDiscreteGpu);
     settingsWidget_->setCloseToTray(settings_.closeToTray);
+    settingsWidget_->setAutoMixSettings(settings_.autoMixEnabled, settings_.autoMixStyle,
+                                        settings_.autoMixDurationSec, settings_.autoMixUseStems);
     settingsWidget_->setDevicePresetBindings(settings_.devicePresetMap);
 
     onlineService_ = new OnlineMetadataService(this);
@@ -530,6 +542,7 @@ void MainWindow::buildUi() {
     // === RIGHT COLLAPSIBLE STUDIO DRAWER (304px <-> 0px spring slide) ===
     queuePanel_ = new QueuePanelWidget();
     queuePanel_->setFixedWidth(304);
+    queuePanel_->setAutoMixState(settings_.autoMixEnabled, settings_.autoMixStyle, settings_.autoMixDurationSec);
     body->addWidget(queuePanel_);
     outer->addWidget(fullBodyWidget_, 1);
 
@@ -605,6 +618,12 @@ void MainWindow::buildUi() {
             [this](const std::vector<TrackRecord>& tracks) {
                 queue_.insert(queue_.end(), tracks.begin(), tracks.end());
                 queuePanel_->setQueue(queue_, currentQueueIndex_);
+            });
+    connect(libraryWidget_, &LibraryWidget::openInMashupRequested, this,
+            [this](const TrackRecord& tr, bool asVocals) {
+                setActiveNav(6);
+                remixWidget_->setModeIndex(0);
+                remixWidget_->loadQuickMashupTrack(QString::fromStdString(tr.effectiveKey()), asVocals);
             });
     connect(libraryWidget_, &LibraryWidget::editTagsRequested, this, &MainWindow::openTagEditor);
     connect(libraryWidget_, &LibraryWidget::editTagsBatchRequested, this,
@@ -699,6 +718,15 @@ void MainWindow::buildUi() {
         settings_.closeToTray = on;
         if (trayIcon_) trayIcon_->setVisible(on);
     });
+    connect(settingsWidget_, &OutputSettingsWidget::autoMixSettingsChanged, this,
+            [this](bool en, int style, double dur, bool useStems) {
+                settings_.autoMixEnabled = en;
+                settings_.autoMixStyle = std::clamp(style, 0, 3);
+                settings_.autoMixDurationSec = std::clamp(dur, 6.0, 16.0);
+                settings_.autoMixUseStems = useStems;
+                syncAutoMixUi();
+                prepareNextAutoMix();
+            });
     connect(remixWidget_, &RemixStudioWidget::discreteGpuChanged, this, [this](bool on) {
         settings_.useDiscreteGpu = on;
         if (settingsWidget_) settingsWidget_->setUseDiscreteGpu(on);
@@ -738,6 +766,13 @@ void MainWindow::buildUi() {
 
     // === Wire QueuePanelWidget ===
     connect(queuePanel_, &QueuePanelWidget::seekRequested, this, [this](double sec) { emitSeekWithMpris(sec); });
+    connect(queuePanel_, &QueuePanelWidget::autoMixConfigChanged, this, [this](bool en, int style, double dur) {
+        settings_.autoMixEnabled = en;
+        settings_.autoMixStyle = std::clamp(style, 0, 3);
+        settings_.autoMixDurationSec = std::clamp(dur, 6.0, 16.0);
+        syncAutoMixUi();
+        prepareNextAutoMix();
+    });
     connect(queuePanel_, &QueuePanelWidget::tracksDroppedToQueue, this, [this, showNotice](const QStringList& keys) {
         int added = 0;
         for (const QString& k : keys) {
@@ -1658,6 +1693,8 @@ void MainWindow::connectEngineCallbacks() {
                 lastDisplayedKey_ = currentTrack_.effectiveKey();
                 updateNowPlayingUi(currentTrack_);
                 queuePanel_->setQueue(queue_, currentQueueIndex_);
+                autoMixPreparedForCurrent_ = false;
+                prepareNextAutoMix();
             }
         }, Qt::QueuedConnection);
     };
@@ -1766,6 +1803,8 @@ void MainWindow::playQueueIndex(int index, double initialSeekSec) {
     if (initialSeekSec > 0.5 && initialSeekSec < tr.durationSec) engine_.seek(initialSeekSec);
     ensureUiTimerRunning();
     db_.incrementPlayCount(tr.effectiveKey());
+    autoMixPreparedForCurrent_ = false;
+    prepareNextAutoMix();
 }
 
 int MainWindow::computeNextIndex() const {
@@ -1791,6 +1830,9 @@ int MainWindow::computePrevIndex() const {
 }
 
 void MainWindow::queueNextForGapless() {
+    if (settings_.autoMixEnabled && !settings_.dsp.bitPerfectMode && autoMixPreparedForCurrent_) {
+        return; // AutoMix transition already queued by prepareNextAutoMix()
+    }
     const int next = computeNextIndex();
     if (next < 0 || next >= static_cast<int>(queue_.size())) return;
     const auto& tr = queue_[next];
@@ -1798,6 +1840,159 @@ void MainWindow::queueNextForGapless() {
     rg.hasTrackGain = tr.hasRgTrack; rg.trackGainDb = tr.rgTrackGainDb; rg.trackPeak = tr.rgTrackPeak;
     rg.hasAlbumGain = tr.hasRgAlbum; rg.albumGainDb = tr.rgAlbumGainDb; rg.albumPeak = tr.rgAlbumPeak;
     engine_.queueNextGapless(tr.path, rg, tr.startSec, tr.endSec);
+}
+
+void MainWindow::syncAutoMixUi() {
+    if (queuePanel_) {
+        queuePanel_->setAutoMixState(settings_.autoMixEnabled, settings_.autoMixStyle, settings_.autoMixDurationSec);
+    }
+    if (settingsWidget_) {
+        settingsWidget_->setAutoMixSettings(settings_.autoMixEnabled, settings_.autoMixStyle,
+                                            settings_.autoMixDurationSec, settings_.autoMixUseStems);
+    }
+}
+
+void MainWindow::cancelAutoMixPrep() {
+    ++autoMixPrepGen_;
+    if (autoMixCancel_) autoMixCancel_->store(true);
+    autoMixPreparedForCurrent_ = false;
+    preparedAutoMixNextIdx_ = -1;
+}
+
+void MainWindow::prepareNextAutoMix() {
+    cancelAutoMixPrep();
+    if (!queuePanel_) return;
+    if (!settings_.autoMixEnabled) {
+        queuePanel_->setAutoMixStatus(QString(), false);
+        return;
+    }
+    if (settings_.dsp.bitPerfectMode) {
+        queuePanel_->setAutoMixStatus("Bypassed in Bit-Perfect", false);
+        return;
+    }
+    const int nextIdx = computeNextIndex();
+    if (currentTrack_.path.empty() || nextIdx < 0 || nextIdx >= static_cast<int>(queue_.size())) {
+        queuePanel_->setAutoMixStatus("Waiting for next track", false);
+        return;
+    }
+    const TrackRecord trA = currentTrack_;
+    const TrackRecord trB = queue_[nextIdx];
+    const uint64_t gen = autoMixPrepGen_.load();
+    auto cancelTok = std::make_shared<std::atomic<bool>>(false);
+    autoMixCancel_ = cancelTok;
+
+    const int styleInt = settings_.autoMixStyle;
+    const double transSec = settings_.autoMixDurationSec;
+    const bool keyMatch = settings_.autoMixKeyMatch;
+    const bool wantStems = settings_.autoMixUseStems && (styleInt != static_cast<int>(AutoMixStyle::BeatFade));
+    const std::string modDir = modules_ ? modules_->moduleDir("remix").toStdString() : std::string();
+    const std::string cacheRoot = SettingsStore::stemCacheDir().toStdString();
+    const bool modOk = wantStems && StemSeparator::moduleAvailable(modDir);
+    const bool useGpu = settings_.useDiscreteGpu;
+    const int shifts = settings_.remixShifts;
+
+    TrackAnalysisRecord cachedA{}, cachedB{};
+    const bool haveCachedA = db_.loadTrackAnalysis(trA.effectiveKey(), cachedA);
+    const bool haveCachedB = db_.loadTrackAnalysis(trB.effectiveKey(), cachedB);
+
+    queuePanel_->setAutoMixStatus(modOk ? "Analyzing & prepping stems..." : "Analyzing beat / key...", false);
+    QPointer<MainWindow> self(this);
+    std::thread([self, gen, cancelTok, nextIdx, trA, trB, haveCachedA, cachedA, haveCachedB, cachedB,
+                 styleInt, transSec, keyMatch, modOk, modDir, cacheRoot, useGpu, shifts]() {
+        TrackAnalysis anA{cachedA.bpm, cachedA.firstBeatSec, cachedA.musicalKey, cachedA.confidence};
+        TrackAnalysis anB{cachedB.bpm, cachedB.firstBeatSec, cachedB.musicalKey, cachedB.confidence};
+        if (!haveCachedA && !cancelTok->load()) {
+            anA = BpmKeyAnalyzer::analyzeFile(trA.path, trA.startSec, trA.endSec);
+        }
+        if (!haveCachedB && !cancelTok->load()) {
+            anB = BpmKeyAnalyzer::analyzeFile(trB.path, trB.startSec, trB.endSec);
+        }
+        if (cancelTok->load()) return;
+
+        const double startA = AutoMixTransition::computeTransitionStartA(trA.durationSec, anA.firstBeatSec, anA.bpm, transSec);
+        const double entryB = AutoMixTransition::computeEntryOffsetB(trB.durationSec, anB.firstBeatSec, anB.bpm);
+
+        AutoMixSpec spec;
+        spec.enabled = true;
+        spec.style = static_cast<AutoMixStyle>(std::clamp(styleInt, 0, 3));
+        spec.durationSec = transSec;
+        spec.bpmA = anA.bpm;
+        spec.bpmB = anB.bpm;
+        spec.firstBeatA = anA.firstBeatSec;
+        spec.firstBeatB = anB.firstBeatSec;
+        spec.keyA = anA.musicalKey;
+        spec.keyB = anB.musicalKey;
+        spec.keyMatch = keyMatch;
+        spec.transitionStartA = startA;
+        spec.entryOffsetB = entryB;
+
+        if (modOk && !cancelTok->load()) {
+            SeparationOptions sopts;
+            sopts.useDiscreteGpu = useGpu;
+            sopts.shifts = shifts;
+            sopts.overlap = 0.25;
+            sopts.transitionPower = 1.0;
+
+            StemSet fullA = StemSeparator::cachedStemsForTrack(trA.path, cacheRoot);
+            if (fullA.complete()) {
+                spec.stemsA = fullA;
+                spec.stemsAAreSegments = false;
+            } else {
+                const double segStart = std::max(0.0, startA - 2.0);
+                const std::string segDir = cacheRoot + "/automix_tmp/" + StemSeparator::trackCacheHash(trA.path) + "_tail";
+                std::string err;
+                if (StemSeparator::separateSegment(trA.path, segStart, transSec + 4.0, modDir, segDir, sopts, spec.stemsA, *cancelTok, &err)) {
+                    spec.stemsAAreSegments = true;
+                    spec.segAStartSec = segStart;
+                }
+            }
+
+            if (!cancelTok->load()) {
+                StemSet fullB = StemSeparator::cachedStemsForTrack(trB.path, cacheRoot);
+                if (fullB.complete()) {
+                    spec.stemsB = fullB;
+                    spec.stemsBAreSegments = false;
+                } else {
+                    const double segStart = std::max(0.0, entryB - 1.0);
+                    const std::string segDir = cacheRoot + "/automix_tmp/" + StemSeparator::trackCacheHash(trB.path) + "_head";
+                    std::string err;
+                    if (StemSeparator::separateSegment(trB.path, segStart, transSec + 4.0, modDir, segDir, sopts, spec.stemsB, *cancelTok, &err)) {
+                        spec.stemsBAreSegments = true;
+                        spec.segBStartSec = segStart;
+                    }
+                }
+            }
+        }
+        if (cancelTok->load()) return;
+
+        QMetaObject::invokeMethod(qApp, [self, gen, nextIdx, trA, trB, anA, anB, haveCachedA, haveCachedB, spec]() {
+            if (!self || gen != self->autoMixPrepGen_.load()) return;
+            if (!haveCachedA && anA.valid()) {
+                self->db_.saveTrackAnalysis({trA.effectiveKey(), anA.bpm, anA.musicalKey, anA.confidence, anA.firstBeatSec});
+            }
+            if (!haveCachedB && anB.valid()) {
+                self->db_.saveTrackAnalysis({trB.effectiveKey(), anB.bpm, anB.musicalKey, anB.confidence, anB.firstBeatSec});
+            }
+            TrackReplayGainInfo rg;
+            rg.hasTrackGain = trB.hasRgTrack; rg.trackGainDb = trB.rgTrackGainDb; rg.trackPeak = trB.rgTrackPeak;
+            rg.hasAlbumGain = trB.hasRgAlbum; rg.albumGainDb = trB.rgAlbumGainDb; rg.albumPeak = trB.rgAlbumPeak;
+            self->engine_.queueNextAutoMix(trB.path, rg, trB.startSec, trB.endSec, spec);
+            self->preparedAutoMixNextIdx_ = nextIdx;
+            self->autoMixPreparedForCurrent_ = true;
+
+            const bool stemMode = spec.stemsA.complete() && spec.stemsB.complete();
+            QString info = QString("Ready: %1").arg(stemMode ? "Stems" : "DSP Swap");
+            if (anA.bpm > 10.0 && anB.bpm > 10.0) {
+                info += QString(" · %1→%2 BPM").arg(anA.bpm, 0, 'f', 0).arg(anB.bpm, 0, 'f', 0);
+            }
+            if (anA.musicalKey >= 0 && anB.musicalKey >= 0) {
+                info += QString(" · %1→%2")
+                    .arg(QString::fromStdString(BpmKeyAnalyzer::keyShortName(anA.musicalKey)),
+                         QString::fromStdString(BpmKeyAnalyzer::keyShortName(anB.musicalKey)));
+            }
+            self->queuePanel_->setAutoMixStatus(info, false);
+        }, Qt::QueuedConnection);
+    }).detach();
 }
 
 void MainWindow::refreshBookmarkMarkers() {
@@ -2290,7 +2485,11 @@ bool MainWindow::runSmokeTest(const QString& screenshotDir) {
     if (saveShots) {
         applyTheme(0);
         setActiveNav(0); QApplication::processEvents();
+        queuePanel_->setAutoMixState(true, 0, 10.0);
+        queuePanel_->setAutoMixStatus("Ready: Stems · 122→124 BPM · 8A→8A", false);
+        QApplication::processEvents();
         grab().save(screenshotDir + "/01_player_dark.png");
+        queuePanel_->setAutoMixState(settings_.autoMixEnabled, settings_.autoMixStyle, settings_.autoMixDurationSec);
 
         setActiveNav(1); QApplication::processEvents();
         grab().save(screenshotDir + "/02_library_dark.png");
@@ -2315,8 +2514,15 @@ bool MainWindow::runSmokeTest(const QString& screenshotDir) {
         grab().save(screenshotDir + "/04_dsp_eq_dark.png");
         dspWidget_->setDspConfig(settings_.dsp, 48000);
 
-        setActiveNav(6); QApplication::processEvents();
+        setActiveNav(6);
+        remixWidget_->setModeIndex(0);
+        QApplication::processEvents();
         grab().save(screenshotDir + "/05_remix_dark.png");
+
+        remixWidget_->setModeIndex(1);
+        QApplication::processEvents();
+        grab().save(screenshotDir + "/05b_remix_studio4_dark.png");
+        remixWidget_->setModeIndex(0);
 
         setActiveNav(7); QApplication::processEvents();
         grab().save(screenshotDir + "/06_calibration_dark.png");

@@ -401,6 +401,11 @@ AppSettings SettingsStore::load(const QString& path) {
     s.useDiscreteGpu = root["useDiscreteGpu"].toBool(false);
     s.remixShifts = qBound(0, root["remixShifts"].toInt(0), 2);
     s.closeToTray = root["closeToTray"].toBool(false);
+    s.autoMixEnabled = root["autoMixEnabled"].toBool(false);
+    s.autoMixStyle = qBound(0, root["autoMixStyle"].toInt(0), 3);
+    s.autoMixDurationSec = qBound(6.0, root["autoMixDurationSec"].toDouble(10.0), 16.0);
+    s.autoMixKeyMatch = root["autoMixKeyMatch"].toBool(true);
+    s.autoMixUseStems = root["autoMixUseStems"].toBool(true);
     s.devicePresetMap.clear();
     if (auto dm = root["devicePresetMap"].toObject(); !dm.isEmpty()) {
         for (auto it = dm.begin(); it != dm.end(); ++it) {
@@ -433,6 +438,11 @@ bool SettingsStore::save(const AppSettings& s, const QString& path) {
     root["useDiscreteGpu"] = s.useDiscreteGpu;
     root["remixShifts"] = qBound(0, s.remixShifts, 2);
     root["closeToTray"] = s.closeToTray;
+    root["autoMixEnabled"] = s.autoMixEnabled;
+    root["autoMixStyle"] = qBound(0, s.autoMixStyle, 3);
+    root["autoMixDurationSec"] = qBound(6.0, s.autoMixDurationSec, 16.0);
+    root["autoMixKeyMatch"] = s.autoMixKeyMatch;
+    root["autoMixUseStems"] = s.autoMixUseStems;
     QJsonObject dm;
     for (auto it = s.devicePresetMap.constBegin(); it != s.devicePresetMap.constEnd(); ++it) {
         if (!it.value().isEmpty()) dm[it.key()] = it.value();

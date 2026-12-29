@@ -98,6 +98,18 @@ public:
                               std::atomic<bool>& cancel,
                               std::string* error = nullptr);
 
+    // Runs htdemucs ONNX inference on ONLY [startSec, startSec + durationSec] for fast Playlist Auto-Mix.
+    // Reuses outDir immediately if all 4 stems already exist. Source file is strictly read-only.
+    static bool separateSegment(const std::string& trackPath,
+                                double startSec,
+                                double durationSec,
+                                const std::string& moduleDir,
+                                const std::string& outDir,
+                                const SeparationOptions& opts,
+                                StemSet& outStems,
+                                std::atomic<bool>& cancel,
+                                std::string* error = nullptr);
+
     // Backward-compatible overload using default SeparationOptions{}.
     static bool separateTrack(const std::string& trackPath,
                               const std::string& moduleDir,

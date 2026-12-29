@@ -5,9 +5,11 @@
 
 #include <QComboBox>
 #include <QLabel>
+#include <QListWidget>
 #include <QProgressBar>
 #include <QPushButton>
 #include <QSlider>
+#include <QStackedWidget>
 #include <QTimer>
 #include <QWidget>
 
@@ -22,6 +24,7 @@ class IconButton;
 class ModuleManager;
 class NumericScrubberWidget;
 class RotaryKnobWidget;
+class SegmentedSwitchWidget;
 class TactileToggleWidget;
 
 // Non-destructive 4-stem Remix Studio (Vocals / Drums / Bass / Other) with BPM/Key Auto-Sync,
@@ -39,6 +42,8 @@ public:
     void refreshPresets();
     void refreshModuleStatus();
     void setPlayingState(bool playing);
+    void setModeIndex(int mode); // 0=Quick Mashup, 1=4-Stem Studio
+    void loadQuickMashupTrack(const QString& segmentKey, bool asVocals = true);
 
     static QString remixConfigToJson(const RemixConfig& cfg);
     static bool remixConfigFromJson(const QString& json, RemixConfig& out);
@@ -72,8 +77,15 @@ private:
     };
 
     void buildUi();
+    QWidget* buildQuickMashupPage();
     void syncUiFromConfig();
+    void syncQuickMashupUi();
     void pushLiveParams();
+    void applyMashupGains();
+    void refreshMashupMatches();
+    void scanLibraryBpmKey();
+    void mixAndPlayQuickMashup();
+    void swapMashupDecks();
     void loadTrackIntoLane(int lane, const QString& segmentKey);
     void separateLane(int lane);
     void separateAllLanes();
@@ -104,6 +116,37 @@ private:
 
     QWidget* moduleBanner_ = nullptr;
     QLabel* moduleBannerLabel_ = nullptr;
+    SegmentedSwitchWidget* modeSwitch_ = nullptr;
+    QStackedWidget* modeStack_ = nullptr;
+    // Quick Mashup (Page 0) controls
+    QComboBox* qmVocCombo_ = nullptr;
+    QComboBox* qmInstCombo_ = nullptr;
+    QLabel* qmVocStatus_ = nullptr;
+    QLabel* qmInstStatus_ = nullptr;
+    QLabel* qmVocMeta_ = nullptr;
+    QLabel* qmInstMeta_ = nullptr;
+    QSlider* qmVocGain_ = nullptr;
+    QSlider* qmInstGain_ = nullptr;
+    QSlider* qmBlendSlider_ = nullptr;
+    QProgressBar* qmVocMeter_ = nullptr;
+    QProgressBar* qmInstMeter_ = nullptr;
+    QProgressBar* qmProgBar_ = nullptr;
+    QPushButton* qmDrumsBtn_ = nullptr;
+    QPushButton* qmBassBtn_ = nullptr;
+    QPushButton* qmOtherBtn_ = nullptr;
+    QPushButton* qmMixBtn_ = nullptr;
+    QPushButton* qmScanLibBtn_ = nullptr;
+    NumericScrubberWidget* qmBpmScrub_ = nullptr;
+    QComboBox* qmKeyMatchCombo_ = nullptr;
+    QListWidget* qmMatchesList_ = nullptr;
+    double qmVocGainDb_ = 0.0;
+    double qmInstGainDb_ = 0.0;
+    double qmBlend_ = 0.0; // -1.0 vocals .. 0 balanced .. +1.0 inst
+    int qmKeyMatchMode_ = 0; // 0=Match Inst, 1=Match Vocals, 2=Original
+    bool qmScanningLib_ = false;
+    QString qmVocKey_;
+    QString qmInstKey_;
+
     QComboBox* presetCombo_ = nullptr;
     IconButton* playBtn_ = nullptr;
     NumericScrubberWidget* masterBpmScrub_ = nullptr;

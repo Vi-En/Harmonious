@@ -28,6 +28,12 @@ struct AppSettings {
     bool useDiscreteGpu = false;
     int remixShifts = 0;
     bool closeToTray = false;
+    // Playlist Stem Auto-Mix preferences
+    bool autoMixEnabled = false;
+    int autoMixStyle = 0; // 0=VocalOverInst, 1=BassSwap, 2=SmoothBlend, 3=BeatFade
+    double autoMixDurationSec = 10.0;
+    bool autoMixKeyMatch = true;
+    bool autoMixUseStems = true;
     // Per-output-device auto-switching DSP preset binding (deviceId -> presetName)
     QMap<QString, QString> devicePresetMap;
 };

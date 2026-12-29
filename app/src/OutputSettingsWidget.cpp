@@ -221,6 +221,42 @@ OutputSettingsWidget::OutputSettingsWidget(LibraryDatabase* db, ModuleManager* m
     xfadeRow->addWidget(xfadeLabel_);
     outLay->addLayout(xfadeRow);
 
+    auto* amRow = new QHBoxLayout();
+    amRow->setSpacing(10);
+    autoMixTog_ = new TactileToggleWidget("Playlist Auto-Mix");
+    autoMixTog_->setToolTip("Automatically blend outgoing and incoming songs on beat/key (bypassed in Bit-Perfect mode)");
+    autoMixStyleCombo_ = new QComboBox();
+    autoMixStyleCombo_->addItem("Vocal → Inst", 0);
+    autoMixStyleCombo_->addItem("Bass Swap", 1);
+    autoMixStyleCombo_->addItem("Smooth Blend", 2);
+    autoMixStyleCombo_->addItem("Beat Fade", 3);
+    autoMixDurCombo_ = new QComboBox();
+    autoMixDurCombo_->addItem("8 s", 8.0);
+    autoMixDurCombo_->addItem("10 s", 10.0);
+    autoMixDurCombo_->addItem("12 s", 12.0);
+    autoMixDurCombo_->addItem("16 s", 16.0);
+    autoMixDurCombo_->setCurrentIndex(1);
+    autoMixStemsTog_ = new TactileToggleWidget("Use Stems");
+    autoMixStemsTog_->setChecked(true);
+    autoMixStemsTog_->setToolTip("Separate transition tails/heads with HTDemucs when Remix module is installed");
+    auto emitAm = [this]() {
+        if (updating_) return;
+        emit autoMixSettingsChanged(autoMixTog_->isChecked(),
+                                    autoMixStyleCombo_->currentData().toInt(),
+                                    autoMixDurCombo_->currentData().toDouble(),
+                                    autoMixStemsTog_->isChecked());
+    };
+    connect(autoMixTog_, &TactileToggleWidget::toggled, this, emitAm);
+    connect(autoMixStyleCombo_, qOverload<int>(&QComboBox::currentIndexChanged), this, emitAm);
+    connect(autoMixDurCombo_, qOverload<int>(&QComboBox::currentIndexChanged), this, emitAm);
+    connect(autoMixStemsTog_, &TactileToggleWidget::toggled, this, emitAm);
+    amRow->addWidget(autoMixTog_);
+    amRow->addWidget(autoMixStyleCombo_);
+    amRow->addWidget(autoMixDurCombo_);
+    amRow->addWidget(autoMixStemsTog_);
+    amRow->addStretch();
+    outLay->addLayout(amRow);
+
     closeToTrayTog_ = new TactileToggleWidget("Close to system tray (keep playing in background)");
     connect(closeToTrayTog_, &TactileToggleWidget::toggled, this, [this](bool on) {
         if (!updating_) emit closeToTrayChanged(on);
@@ -720,6 +756,26 @@ void OutputSettingsWidget::refreshFolders() {
 
 void OutputSettingsWidget::setScanStatus(const QString& status) {
     scanStatusLabel_->setText(status);
+}
+
+void OutputSettingsWidget::setAutoMixSettings(bool enabled, int style, double durationSec, bool useStems) {
+    updating_ = true;
+    if (autoMixTog_) autoMixTog_->setChecked(enabled);
+    if (autoMixStyleCombo_) {
+        const int idx = autoMixStyleCombo_->findData(std::clamp(style, 0, 3));
+        if (idx >= 0) autoMixStyleCombo_->setCurrentIndex(idx);
+    }
+    if (autoMixDurCombo_) {
+        int best = 1;
+        double bestDiff = 999.0;
+        for (int i = 0; i < autoMixDurCombo_->count(); ++i) {
+            const double d = std::abs(autoMixDurCombo_->itemData(i).toDouble() - durationSec);
+            if (d < bestDiff) { bestDiff = d; best = i; }
+        }
+        autoMixDurCombo_->setCurrentIndex(best);
+    }
+    if (autoMixStemsTog_) autoMixStemsTog_->setChecked(useStems);
+    updating_ = false;
 }
 
 } // namespace harmonious::ui
