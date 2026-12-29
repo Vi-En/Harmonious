@@ -314,6 +314,23 @@ OutputSettingsWidget::OutputSettingsWidget(LibraryDatabase* db, ModuleManager* m
     scDiv->setFixedHeight(1);
     modLay->addWidget(scDiv);
 
+    // Hardware acceleration row (discrete GPU toggle for ONNX stem separation)
+    auto* gpuRow = new QHBoxLayout();
+    gpuRow->setSpacing(12);
+    gpuToggle_ = new TactileToggleWidget("Discrete GPU (CUDA / ROCm)");
+    connect(gpuToggle_, &TactileToggleWidget::toggled, this, [this](bool on) {
+        if (!updating_) emit discreteGpuChanged(on);
+    });
+    const GpuInfo gpuInfo = StemSeparator::detectDiscreteGpu();
+    gpuStatusLabel_ = new QLabel(gpuInfo.available
+        ? QString::fromStdString(gpuInfo.name)
+        : QStringLiteral("No discrete GPU detected — CPU mode"));
+    gpuStatusLabel_->setObjectName("mono");
+    gpuRow->addWidget(gpuToggle_);
+    gpuRow->addStretch();
+    gpuRow->addWidget(gpuStatusLabel_);
+    modLay->addLayout(gpuRow);
+
     auto* scRow = new QHBoxLayout();
     scRow->setSpacing(10);
     stemCacheLabel_ = new QLabel("Stem Cache: 0 MB");
@@ -389,6 +406,12 @@ void OutputSettingsWidget::setModulesRepo(const QString& repo) {
 void OutputSettingsWidget::setStemCacheLimitGb(int gb) {
     updating_ = true;
     if (auto* s = qobject_cast<QSpinBox*>(stemLimitSpinWidget_)) s->setValue(std::clamp(gb, 1, 32));
+    updating_ = false;
+}
+
+void OutputSettingsWidget::setUseDiscreteGpu(bool on) {
+    updating_ = true;
+    if (gpuToggle_) gpuToggle_->setChecked(on);
     updating_ = false;
 }
 

@@ -202,11 +202,14 @@ void RemixStudioWidget::buildUi() {
     mbLay->addWidget(modLocalBtn);
     bLay->addWidget(moduleBanner_);
 
-    // Master Sync control strip
+    // Master Sync control strip (Row 1: Playback/BPM/Key/Auto-Sync, Row 2: GPU/Quality/Batch Separation)
     auto* masterCard = new QFrame();
     masterCard->setObjectName("rackModule");
-    auto* mLay = new QHBoxLayout(masterCard);
-    mLay->setContentsMargins(18, 12, 18, 12);
+    auto* mOuter = new QVBoxLayout(masterCard);
+    mOuter->setContentsMargins(18, 12, 18, 12);
+    mOuter->setSpacing(10);
+    auto* mLay = new QHBoxLayout();
+    mLay->setContentsMargins(0, 0, 0, 0);
     mLay->setSpacing(14);
 
     playBtn_ = new IconButton(IconId::Play, "Play Remix", IconButton::Style::Tonal);
@@ -258,6 +261,69 @@ void RemixStudioWidget::buildUi() {
     mLay->addWidget(analyzeBtn);
 
     mLay->addStretch();
+    mOuter->addLayout(mLay);
+
+    auto* mDiv = new QFrame();
+    mDiv->setObjectName("hairline");
+    mDiv->setFixedHeight(1);
+    mOuter->addWidget(mDiv);
+
+    auto* sepRow = new QHBoxLayout();
+    sepRow->setContentsMargins(0, 0, 0, 0);
+    sepRow->setSpacing(12);
+
+    gpuTog_ = new TactileToggleWidget("Discrete GPU");
+    const GpuInfo gpu = StemSeparator::detectDiscreteGpu();
+    gpuTog_->setToolTip(gpu.available
+        ? QString::fromStdString(gpu.name) + " (falls back to CPU if module lacks GPU EP)"
+        : "No discrete GPU detected — will use CPU");
+    connect(gpuTog_, &TactileToggleWidget::toggled, this, [this](bool on) {
+        if (updating_) return;
+        useDiscreteGpu_ = on;
+        emit discreteGpuChanged(on);
+    });
+    sepRow->addWidget(gpuTog_);
+
+    auto* qLbl = new QLabel("QUALITY");
+    qLbl->setObjectName("sectionLabel");
+    sepRow->addWidget(qLbl);
+
+    qualityCombo_ = new QComboBox();
+    qualityCombo_->setMinimumWidth(148);
+    qualityCombo_->addItem("Standard (1×)", 0);
+    qualityCombo_->addItem("HQ Shifts (2×)", 1);
+    qualityCombo_->addItem("Ultra Shifts (3×)", 2);
+    connect(qualityCombo_, qOverload<int>(&QComboBox::currentIndexChanged), this, [this](int) {
+        if (updating_) return;
+        remixShifts_ = std::clamp(qualityCombo_->currentData().toInt(), 0, 2);
+        emit remixShiftsChanged(remixShifts_);
+    });
+    sepRow->addWidget(qualityCombo_);
+
+    sepRow->addStretch();
+
+    fillAllBtn_ = new QPushButton("Fill 4 Lanes");
+    fillAllBtn_->setFixedHeight(28);
+    fillAllBtn_->setToolTip("Assign the first selected track across Vocals, Drums, Bass, and Other");
+    connect(fillAllBtn_, &QPushButton::clicked, this, &RemixStudioWidget::fillAllLanesFromSelected);
+    sepRow->addWidget(fillAllBtn_);
+
+    sepAllBtn_ = new QPushButton("Separate All");
+    sepAllBtn_->setFixedHeight(28);
+    sepAllBtn_->setToolTip("Separate every unique track assigned in the 4 lanes");
+    connect(sepAllBtn_, &QPushButton::clicked, this, &RemixStudioWidget::separateAllLanes);
+    sepRow->addWidget(sepAllBtn_);
+
+    cancelBtn_ = new QPushButton("Cancel");
+    cancelBtn_->setFixedHeight(28);
+    cancelBtn_->hide();
+    connect(cancelBtn_, &QPushButton::clicked, this, [this]() {
+        cancelWork_.store(true);
+        statusLabel_->setText("Cancelling...");
+    });
+    sepRow->addWidget(cancelBtn_);
+
+    mOuter->addLayout(sepRow);
     bLay->addWidget(masterCard);
 
     // 4 clean horizontal stem lanes (Vocals, Drums, Bass, Other)
@@ -398,6 +464,27 @@ void RemixStudioWidget::setStemCacheLimitGb(int gb) {
     cacheLimitGb_ = std::clamp(gb, 1, 32);
 }
 
+void RemixStudioWidget::setUseDiscreteGpu(bool on) {
+    useDiscreteGpu_ = on;
+    updating_ = true;
+    if (gpuTog_) gpuTog_->setChecked(on);
+    updating_ = false;
+}
+
+void RemixStudioWidget::setRemixShifts(int shifts) {
+    remixShifts_ = std::clamp(shifts, 0, 2);
+    updating_ = true;
+    if (qualityCombo_) {
+        for (int i = 0; i < qualityCombo_->count(); ++i) {
+            if (qualityCombo_->itemData(i).toInt() == remixShifts_) {
+                qualityCombo_->setCurrentIndex(i);
+                break;
+            }
+        }
+    }
+    updating_ = false;
+}
+
 void RemixStudioWidget::refreshModuleStatus() {
     const bool ready = modules_ && modules_->isInstalled("remix")
         && StemSeparator::moduleAvailable(modules_->moduleDir("remix").toStdString());
@@ -530,19 +617,31 @@ void RemixStudioWidget::separateLane(int lane) {
         return;
     }
 
+    if (busySeparating_) {
+        statusLabel_->setText("Separation already running — click Cancel to abort.");
+        return;
+    }
+    busySeparating_ = true;
     laneUi_[lane].sepBtn->setEnabled(false);
+    if (sepAllBtn_) sepAllBtn_->setEnabled(false);
+    if (cancelBtn_) cancelBtn_->show();
     laneUi_[lane].progBar->setValue(2);
     laneUi_[lane].progBar->show();
     cancelWork_.store(false);
     QPointer<RemixStudioWidget> self(this);
     auto alive = alive_;
     const std::string path = tr.path;
+    SeparationOptions sopts;
+    sopts.useDiscreteGpu = useDiscreteGpu_;
+    sopts.shifts = remixShifts_;
+    sopts.overlap = 0.25;
+    sopts.transitionPower = 1.0;
 
-    std::thread([self, alive, lane, key, path, modDir, cacheRoot, maxBytes]() {
+    std::thread([self, alive, lane, key, path, modDir, cacheRoot, maxBytes, sopts]() {
         StemSet out;
         std::string err;
         const bool ok = StemSeparator::separateTrack(
-            path, modDir, cacheRoot, maxBytes, out,
+            path, modDir, cacheRoot, maxBytes, sopts, out,
             [self, alive, lane](double p01, const std::string& stage) {
                 if (!alive->load()) return;
                 QMetaObject::invokeMethod(qApp, [self, alive, lane, p01, stage]() {
@@ -552,23 +651,136 @@ void RemixStudioWidget::separateLane(int lane) {
                 }, Qt::QueuedConnection);
             },
             self->cancelWork_, &err);
+        const std::string prov = StemSeparator::activeExecutionProvider();
 
-        QMetaObject::invokeMethod(qApp, [self, alive, lane, key, ok, out, err]() {
+        QMetaObject::invokeMethod(qApp, [self, alive, lane, key, ok, out, err, prov]() {
             if (!alive->load() || !self) return;
+            self->busySeparating_ = false;
             self->laneUi_[lane].sepBtn->setEnabled(true);
+            if (self->sepAllBtn_) self->sepAllBtn_->setEnabled(true);
+            if (self->cancelBtn_) self->cancelBtn_->hide();
             self->laneUi_[lane].progBar->hide();
             if (!ok) {
                 self->statusLabel_->setText(QString("Separation failed: %1").arg(QString::fromStdString(err)));
                 return;
             }
-            // Automatically bind cached stem to any lane currently referencing this track!
             for (int i = 0; i < kRemixLanes; ++i) {
                 if (self->config_.lanes[i].trackKey == key) {
                     self->config_.lanes[i].stemPath = out.pathForLane(i);
                 }
             }
             self->syncUiFromConfig();
-            self->statusLabel_->setText("4 lossless FLAC stems cached. Original library file untouched.");
+            self->statusLabel_->setText(QString("[%1] 4 lossless FLAC stems cached. Original library file untouched.")
+                .arg(QString::fromStdString(prov)));
+        }, Qt::QueuedConnection);
+    }).detach();
+}
+
+void RemixStudioWidget::fillAllLanesFromSelected() {
+    QString srcKey;
+    for (int i = 0; i < kRemixLanes; ++i) {
+        if (!config_.lanes[i].trackKey.empty()) {
+            srcKey = QString::fromStdString(config_.lanes[i].trackKey);
+            break;
+        }
+    }
+    if (srcKey.isEmpty()) {
+        statusLabel_->setText("Select a track in Vocals (or any lane) first.");
+        return;
+    }
+    for (int i = 0; i < kRemixLanes; ++i) {
+        loadTrackIntoLane(i, srcKey);
+    }
+    statusLabel_->setText("Assigned track across all 4 lanes — click Separate All to split its stems.");
+}
+
+void RemixStudioWidget::separateAllLanes() {
+    if (busySeparating_ || !db_) return;
+    std::vector<std::pair<std::string, std::string>> jobs; // (trackKey, path)
+    for (int i = 0; i < kRemixLanes; ++i) {
+        const std::string& k = config_.lanes[i].trackKey;
+        if (k.empty()) continue;
+        bool seen = false;
+        for (const auto& j : jobs) if (j.first == k) { seen = true; break; }
+        if (seen) continue;
+        TrackRecord tr;
+        if (db_->trackBySegmentKey(k, tr)) jobs.emplace_back(k, tr.path);
+    }
+    if (jobs.empty()) {
+        statusLabel_->setText("Assign at least one track before running Separate All.");
+        return;
+    }
+
+    const std::string modDir = modules_ ? modules_->moduleDir("remix").toStdString() : std::string();
+    if (!StemSeparator::moduleAvailable(modDir)) {
+        statusLabel_->setText("Install the optional Remix Studio ONNX module in Settings → Modules to separate stems.");
+        return;
+    }
+
+    const std::string cacheRoot = SettingsStore::stemCacheDir().toStdString();
+    const int64_t maxBytes = static_cast<int64_t>(cacheLimitGb_) * 1024LL * 1024LL * 1024LL;
+    SeparationOptions sopts;
+    sopts.useDiscreteGpu = useDiscreteGpu_;
+    sopts.shifts = remixShifts_;
+    sopts.overlap = 0.25;
+    sopts.transitionPower = 1.0;
+
+    busySeparating_ = true;
+    cancelWork_.store(false);
+    if (sepAllBtn_) sepAllBtn_->setEnabled(false);
+    for (int i = 0; i < kRemixLanes; ++i) laneUi_[i].sepBtn->setEnabled(false);
+    if (cancelBtn_) cancelBtn_->show();
+
+    QPointer<RemixStudioWidget> self(this);
+    auto alive = alive_;
+
+    std::thread([self, alive, jobs, modDir, cacheRoot, maxBytes, sopts]() {
+        bool allOk = true;
+        std::string lastErr;
+        for (size_t ji = 0; ji < jobs.size(); ++ji) {
+            if (self->cancelWork_.load()) { allOk = false; lastErr = "Cancelled."; break; }
+            const auto& [key, path] = jobs[ji];
+            StemSet out;
+            std::string err;
+            const bool ok = StemSeparator::separateTrack(
+                path, modDir, cacheRoot, maxBytes, sopts, out,
+                [self, alive, ji, total = jobs.size()](double p01, const std::string& stage) {
+                    if (!alive->load()) return;
+                    QMetaObject::invokeMethod(qApp, [self, alive, ji, total, p01, stage]() {
+                        if (!alive->load() || !self) return;
+                        self->statusLabel_->setText(QString("Track %1/%2 · %3")
+                            .arg(ji + 1).arg(total).arg(QString::fromStdString(stage)));
+                    }, Qt::QueuedConnection);
+                },
+                self->cancelWork_, &err);
+            if (!ok) {
+                allOk = false;
+                lastErr = err;
+                break;
+            }
+            QMetaObject::invokeMethod(qApp, [self, alive, key, out]() {
+                if (!alive->load() || !self) return;
+                for (int i = 0; i < kRemixLanes; ++i) {
+                    if (self->config_.lanes[i].trackKey == key) {
+                        self->config_.lanes[i].stemPath = out.pathForLane(i);
+                    }
+                }
+                self->syncUiFromConfig();
+            }, Qt::QueuedConnection);
+        }
+        const std::string prov = StemSeparator::activeExecutionProvider();
+        QMetaObject::invokeMethod(qApp, [self, alive, allOk, lastErr, count = jobs.size(), prov]() {
+            if (!alive->load() || !self) return;
+            self->busySeparating_ = false;
+            if (self->sepAllBtn_) self->sepAllBtn_->setEnabled(true);
+            for (int i = 0; i < kRemixLanes; ++i) self->laneUi_[i].sepBtn->setEnabled(true);
+            if (self->cancelBtn_) self->cancelBtn_->hide();
+            if (allOk) {
+                self->statusLabel_->setText(QString("[%1] Separated %2 unique track(s) to lossless FLAC cache.")
+                    .arg(QString::fromStdString(prov)).arg(count));
+            } else {
+                self->statusLabel_->setText(QString("Batch separation stopped: %1").arg(QString::fromStdString(lastErr)));
+            }
         }, Qt::QueuedConnection);
     }).detach();
 }

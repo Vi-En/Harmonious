@@ -24,6 +24,8 @@ struct AppSettings {
     int themeMode = 0; // 0=ObsidianStudio (Dark), 1=BraunCeramic (Light)
     QString modulesRepo = QStringLiteral("Vi-En/Harmonious");
     int stemCacheLimitGb = 4;
+    bool useDiscreteGpu = false;
+    int remixShifts = 0;
 };
 
 class SettingsStore {

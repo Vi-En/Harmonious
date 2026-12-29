@@ -19,8 +19,9 @@ Non-destructive 4-stem mixer (`Vocals`, `Drums`, `Bass`, `Other`) with BPM/key s
 ![Remix Studio](docs/screenshots/remix-studio.png)
 
 ### Sound Calibration
-Six-stage loudness-matched blind A/B/Neutral listening test that generates headroom-protected parametric EQ presets.
-![Sound Calibration](docs/screenshots/calibration.png)
+Analytical listening test with Studio (8-band, 3-step) and Quick (6-band, 2-step) modes, ITU-R BS.1770 K-weighted loudness matching, 5 target curves, L/R balance trim, 0–150% strength scaler, consistency score, and Equalizer APO `.txt` export.
+![Sound Calibration — Blind A/B](docs/screenshots/calibration-test.png)
+![Sound Calibration — Results](docs/screenshots/calibration.png)
 
 ### Settings & Optional Modules
 Output backend and hardware DAC controls, optional module installer (`Vi-En/Harmonious`), and stem cache limits.
@@ -31,11 +32,11 @@ Output backend and hardware DAC controls, optional module installer (`Vi-En/Harm
 - **Playback and output**: Gapless decoding via FFmpeg (FLAC, WAV, ALAC, AIFF, MP3, OGG, Opus, DSF/DFF, and more), bit-perfect ALSA (`hw:`) and PipeWire outputs, and DSD/DoP guards to prevent sending raw DoP noise through software mixers.
 - **USB DAC support**: Hardware profile registry (including Fosi Audio DS1 / ES9038Q2M), hardware ALSA mixer volume control when in bit-perfect mode, and hot-plug detection.
 - **64-bit DSP rack**: Up to 60-band parametric EQ and 10-band graphic EQ with 64-step undo/redo/reset, AutoEQ import and Equalizer APO export, FIR convolution, crossfeed, Ambiophonics, per-channel delay, compressor/limiter, SoXR resampling, DSD modulator, and RubberBand time/pitch shifting.
-- **Sound calibration**: SoundID-style 6-stage loudness-matched A/B/Neutral preference test using an offline built-in reference signal (or your own track) to build parametric EQ presets.
+- **Sound calibration**: Studio Analytical (8-band, 3-step staircase) and Quick (6-band, 2-step) blind A/B/Neutral tests using exact ITU-R BS.1770 K-weighted loudness matching, 5 target curves (`Flat`, `Harman Over-Ear 2018`, `Harman In-Ear 2019`, `Diffuse Field`, `Warm Broadcast`), AutoEQ baseline selection, 24-bit/48 kHz offline reference signals (music loop and `-18 dBFS` pink noise), L/R center balance trim, 0–150% calibration strength scaler, per-band breakdown table, consistency score, and Equalizer APO `.txt` export.
 - **Library and metadata**: SQLite library index with incremental refresh (`F5` / `Ctrl+R`), CUE sheets, synced `.lrc` lyrics, EBU R128 loudness and dynamic range scanning, file deletion, tag editing, and optional online lookup for lyrics, artwork, and metadata (LRCLIB, Cover Art Archive, iTunes, MusicBrainz).
 - **Optional modules (`Settings -> Optional Modules & Stem Cache`)**:
   - **Soulseek** (`harmonious-module-soulseek.tar.gz`, GPL-3.0-or-later): Separate download from GitHub Releases (uses headless `pynicotine`) providing search, downloads/uploads, shared folders, wishlists, and user browsing inside the app.
-  - **Remix Studio** (`harmonious-module-remix.tar.gz`, MIT): Supports non-destructive mixing of local files or already-cached stems out of the box. Running 4-stem separation (`htdemucs` via `dlopen`'d ONNX Runtime) requires the optional Remix module, which is not included in the GitHub release yet—you can build it with `packaging/build-module-remix.sh` once you supply `libonnxruntime.so` and `htdemucs.onnx`.
+  - **Remix Studio** (`harmonious-module-remix.tar.gz`, MIT): Supports non-destructive mixing of local files or already-cached stems out of the box, with `Fill 4 Lanes`, `Separate All`, and `Cancel` controls. Running stem separation (`htdemucs` / `htdemucs_6s` via `dlopen`'d ONNX Runtime) uses Demucs input normalization, reflection-padded power-triangular overlap-add, optional multi-shift averaging (`1×` / `2×` / `3×`), warm session caching, atomic FLAC cache writes, 6-stem fold-down, dual-input STFT support, and an optional **Discrete GPU (CUDA / ROCm)** toggle that falls back cleanly to CPU when GPU providers are absent. The ONNX bundle is not attached to GitHub Releases yet—you can build it with `packaging/build-module-remix.sh` once you supply `libonnxruntime.so` and `htdemucs.onnx`.
 
 ## Linux and Distro Support
 

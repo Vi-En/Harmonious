@@ -32,6 +32,8 @@ public:
     ~RemixStudioWidget() override;
 
     void setStemCacheLimitGb(int gb);
+    void setUseDiscreteGpu(bool on);
+    void setRemixShifts(int shifts);
     void refreshLibraryTracks();
     void refreshPresets();
     void refreshModuleStatus();
@@ -43,6 +45,8 @@ signals:
     void playRemixRequested(std::shared_ptr<harmonious::RemixEngine> engine);
     void stopRemixRequested();
     void openModulesSettingsRequested();
+    void discreteGpuChanged(bool on);
+    void remixShiftsChanged(int shifts);
     void statusNotice(const QString& text);
 
 private:
@@ -65,6 +69,8 @@ private:
     void pushLiveParams();
     void loadTrackIntoLane(int lane, const QString& segmentKey);
     void separateLane(int lane);
+    void separateAllLanes();
+    void fillAllLanesFromSelected();
     void analyzeAllLanes();
     void togglePlayback();
     void savePresetDialog();
@@ -80,8 +86,11 @@ private:
     std::vector<TrackRecord> tracks_;
     std::vector<RemixPresetRecord> presets_;
     int cacheLimitGb_ = 4;
+    bool useDiscreteGpu_ = false;
+    int remixShifts_ = 0;
     bool updating_ = false;
     bool playing_ = false;
+    bool busySeparating_ = false;
     std::atomic<bool> cancelWork_{false};
     std::shared_ptr<std::atomic<bool>> alive_ = std::make_shared<std::atomic<bool>>(true);
 
@@ -92,6 +101,11 @@ private:
     NumericScrubberWidget* masterBpmScrub_ = nullptr;
     QComboBox* masterKeyCombo_ = nullptr;
     TactileToggleWidget* autoSyncTog_ = nullptr;
+    TactileToggleWidget* gpuTog_ = nullptr;
+    QComboBox* qualityCombo_ = nullptr;
+    QPushButton* fillAllBtn_ = nullptr;
+    QPushButton* sepAllBtn_ = nullptr;
+    QPushButton* cancelBtn_ = nullptr;
     QLabel* statusLabel_ = nullptr;
     std::array<LaneUi, kRemixLanes> laneUi_{};
 };

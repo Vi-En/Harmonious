@@ -8,6 +8,7 @@
 #include "harmonious/dsp/Agc64.h"
 #include "harmonious/dsp/Ambiophonics64.h"
 #include "harmonious/dsp/AutoEqParser.h"
+#include "harmonious/dsp/CalibrationMath.h"
 #include "harmonious/dsp/Biquad64.h"
 #include "harmonious/dsp/ChannelDelay64.h"
 #include "harmonious/dsp/Convolver64.h"
@@ -1278,6 +1279,105 @@ void testStemCacheAndEviction() {
     std::cout << "  PASS\n";
 }
 
+void testStemSeparatorMathAndGpuDetect() {
+    std::cout << "[TEST] StemSeparatorMathAndGpuDetect\n";
+    constexpr size_t kFrames = 44100; // 1.0 s (multiple chunks with small segLen)
+    constexpr size_t kSegLen = 12000;
+    std::vector<double> stereo(kFrames * 2, 0.0);
+    for (size_t i = 0; i < kFrames; ++i) {
+        const double t = static_cast<double>(i) / 44100.0;
+        const double amp = 0.063; // ~ -24 dBFS quiet master
+        stereo[i * 2 + 0] = 0.03 + amp * std::sin(2.0 * kPi * 220.0 * t);
+        stereo[i * 2 + 1] = -0.01 + amp * std::cos(2.0 * kPi * 330.0 * t);
+    }
+
+    auto verifyIdentity = [&](size_t numStems, int shifts) {
+        SeparationOptions opts;
+        opts.shifts = shifts;
+        opts.overlap = 0.25;
+        opts.transitionPower = 1.0;
+        std::array<std::vector<double>, 4> out;
+        std::atomic<bool> cancel{false};
+        std::string err;
+        const double share = 1.0 / static_cast<double>(numStems);
+        const bool ok = StemSeparator::runNormalizedOverlapAdd(
+            stereo, kSegLen, numStems, opts,
+            [share](const float* inPlanar, size_t segLen, float* outPlanar, size_t stems, size_t, size_t) -> bool {
+                for (size_t s = 0; s < stems; ++s) {
+                    for (size_t k = 0; k < 2 * segLen; ++k) {
+                        outPlanar[s * 2 * segLen + k] = static_cast<float>(inPlanar[k] * share);
+                    }
+                }
+                return true;
+            },
+            out, cancel, &err);
+        CHECK_MSG(ok, err);
+        double maxErr = 0.0;
+        for (size_t k = 0; k < kFrames * 2; ++k) {
+            const double sum = out[0][k] + out[1][k] + out[2][k] + out[3][k];
+            const double e = std::abs(sum - stereo[k]);
+            if (e > maxErr) maxErr = e;
+        }
+        CHECK_MSG(maxErr < 1e-5, "numStems=" + std::to_string(numStems) + " shifts=" + std::to_string(shifts)
+                                  + " maxErr=" + std::to_string(maxErr));
+        // Explicitly verify exact boundary samples (no zeroed edge attenuation)
+        const double errStart = std::abs((out[0][0] + out[1][0] + out[2][0] + out[3][0]) - stereo[0]);
+        const size_t last = kFrames * 2 - 1;
+        const double errEnd = std::abs((out[0][last] + out[1][last] + out[2][last] + out[3][last]) - stereo[last]);
+        CHECK(errStart < 1e-5 && errEnd < 1e-5);
+    };
+
+    verifyIdentity(4, 0);
+    verifyIdentity(4, 1);
+    verifyIdentity(6, 1);
+
+    const GpuInfo gpu = StemSeparator::detectDiscreteGpu();
+    if (gpu.available) {
+        CHECK(!gpu.vendor.empty() && !gpu.name.empty());
+    }
+    CHECK(!StemSeparator::activeExecutionProvider().empty());
+    StemSeparator::releaseSessionCache();
+    std::cout << "  PASS\n";
+}
+
+void testCalibrationMathAndKWeighting() {
+    std::cout << "[TEST] CalibrationMathAndKWeighting\n";
+    CHECK(CalibrationMath::kWeightingPower(1800.0) > CalibrationMath::kWeightingPower(55.0));
+
+    ParametricEqConfig eqMid;
+    eqMid.enabled = true;
+    eqMid.bands.push_back({true, FilterType::Peaking, 1800.0, 4.0, 1.2, EqChannel::Stereo});
+
+    ParametricEqConfig eqSub;
+    eqSub.enabled = true;
+    eqSub.bands.push_back({true, FilterType::LowShelf, 55.0, 4.0, 0.7, EqChannel::Stereo});
+
+    const double luMid = CalibrationMath::computeKWeightedLoudnessDeltaDb(eqMid, 48000);
+    const double luSub = CalibrationMath::computeKWeightedLoudnessDeltaDb(eqSub, 48000);
+    CHECK_MSG(luMid > luSub, "luMid=" + std::to_string(luMid) + " luSub=" + std::to_string(luSub));
+
+    const CalibrationMetrics m = CalibrationMath::analyzeCurve(eqMid, 0.5, 48000);
+    CHECK(m.peakBoostDb > 3.8);
+    CHECK(m.safePreampDb <= -(m.peakBoostDb + 0.45));
+
+    const auto targets = CalibrationMath::targetCurves();
+    CHECK(targets.size() == 5);
+    CHECK(targets[0].id == "flat");
+
+    // Verify APO export & parse round-trip
+    ParametricEqConfig profile;
+    profile.enabled = true;
+    profile.preampDb = m.safePreampDb;
+    profile.bands = eqMid.bands;
+    const std::string apoText = AutoEqParser::exportText(profile, "Harmonious Calibration Test");
+    ParametricEqConfig parsed;
+    CHECK(AutoEqParser::parseText(apoText, parsed));
+    CHECK(parsed.bands.size() == 1);
+    CHECK(std::abs(parsed.bands[0].gainDb - 4.0) < 0.05);
+    CHECK(std::abs(parsed.preampDb - m.safePreampDb) < 0.1);
+    std::cout << "  PASS\n";
+}
+
 int main() {
     std::cout << "=== Harmonious Engine Test Suite ===\n";
     testSpscRingBuffer();
@@ -1304,6 +1404,8 @@ int main() {
     testBpmKeyAnalyzer();
     testRemixEngineMixAndExportAndPresets();
     testStemCacheAndEviction();
+    testStemSeparatorMathAndGpuDetect();
+    testCalibrationMathAndKWeighting();
 
     if (g_failed == 0) {
         std::cout << "\nALL TESTS PASSED.\n";

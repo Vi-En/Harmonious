@@ -32,6 +32,13 @@ mkdir -p "${STAGE}/lib" "${STAGE}/models"
 
 cp -L "${ORT_LIB}" "${STAGE}/lib/libonnxruntime.so"
 chmod 755 "${STAGE}/lib/libonnxruntime.so"
+ORT_DIR="$(dirname "${ORT_LIB}")"
+for prov in libonnxruntime_providers_shared.so libonnxruntime_providers_cuda.so libonnxruntime_providers_rocm.so; do
+    if [[ -f "${ORT_DIR}/${prov}" ]]; then
+        cp -L "${ORT_DIR}/${prov}" "${STAGE}/lib/${prov}"
+        chmod 755 "${STAGE}/lib/${prov}"
+    fi
+done
 cp -L "${MODEL_FILE}" "${STAGE}/models/htdemucs.onnx"
 
 cat > "${STAGE}/module.json" << EOF

@@ -1,5 +1,6 @@
 #include "harmonious/remix/StemSeparator.h"
 #include "harmonious/decode/AudioDecoder.h"
+#include "harmonious/dsp/FftwMutex.h"
 #include "harmonious/dsp/SoxrResampler64.h"
 #include "harmonious/remix/third_party/onnxruntime_c_api.h"
 
@@ -11,14 +12,17 @@ extern "C" {
 }
 
 #include <dlfcn.h>
+#include <fftw3.h>
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <mutex>
 #include <sstream>
 #include <vector>
 
@@ -31,6 +35,9 @@ constexpr double kPi = 3.14159265358979323846;
 constexpr uint32_t kModelRate = 44100;
 constexpr size_t kDefaultSegment = 343980; // 7.8s @ 44.1 kHz (htdemucs ONNX standard)
 
+std::atomic<uint64_t> g_tmpCounter{1};
+std::mutex g_ortMutex;
+
 // FNV-1a 64-bit deterministic hash for stem cache folder names.
 uint64_t fnv1a64(const std::string& s) {
     uint64_t h = 14695981039346656037ULL;
@@ -41,22 +48,417 @@ uint64_t fnv1a64(const std::string& s) {
     return h;
 }
 
+size_t reflectIndex(int64_t idx, size_t len) {
+    if (len <= 1) return 0;
+    const int64_t period = static_cast<int64_t>(len - 1) * 2;
+    int64_t m = idx % period;
+    if (m < 0) m += period;
+    if (m >= static_cast<int64_t>(len)) m = period - m;
+    return static_cast<size_t>(m);
+}
+
 std::string resolveOrtLibPath(const std::string& moduleDir) {
-    const std::string a = moduleDir + "/lib/libonnxruntime.so";
     std::error_code ec;
+    const std::string a = moduleDir + "/lib/libonnxruntime.so";
     if (fs::exists(a, ec)) return a;
     const std::string b = moduleDir + "/libonnxruntime.so";
     if (fs::exists(b, ec)) return b;
     return {};
 }
 
+// Tiny JSON string extractor for module.json "model_file" field (no extra dep).
+std::string readModuleJsonModelFile(const std::string& moduleDir) {
+    std::ifstream f(moduleDir + "/module.json");
+    if (!f) return {};
+    std::string content((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    const size_t kPos = content.find("\"model_file\"");
+    if (kPos == std::string::npos) return {};
+    const size_t cPos = content.find(':', kPos + 12);
+    if (cPos == std::string::npos) return {};
+    const size_t q1 = content.find('"', cPos + 1);
+    if (q1 == std::string::npos) return {};
+    const size_t q2 = content.find('"', q1 + 1);
+    if (q2 == std::string::npos) return {};
+    return content.substr(q1 + 1, q2 - q1 - 1);
+}
+
 std::string resolveModelPath(const std::string& moduleDir) {
-    const std::string a = moduleDir + "/models/htdemucs.onnx";
     std::error_code ec;
-    if (fs::exists(a, ec)) return a;
-    const std::string b = moduleDir + "/htdemucs.onnx";
-    if (fs::exists(b, ec)) return b;
+    const std::string declared = readModuleJsonModelFile(moduleDir);
+    if (!declared.empty() && declared.find("..") == std::string::npos) {
+        const std::string dp = moduleDir + "/" + declared;
+        if (fs::is_regular_file(dp, ec)) return dp;
+        const std::string dp2 = moduleDir + "/models/" + declared;
+        if (fs::is_regular_file(dp2, ec)) return dp2;
+    }
+
+    const std::array<const char*, 5> candidates = {
+        "/models/htdemucs.onnx",
+        "/models/htdemucs_ft.onnx",
+        "/models/htdemucs_6s.onnx",
+        "/models/model.onnx",
+        "/htdemucs.onnx"
+    };
+    for (const char* rel : candidates) {
+        const std::string p = moduleDir + rel;
+        if (fs::is_regular_file(p, ec)) return p;
+    }
+
+    // Fallback: pick first *.onnx file in models/ or moduleDir/
+    for (const std::string& dir : {moduleDir + "/models", moduleDir}) {
+        if (!fs::is_directory(dir, ec)) continue;
+        for (const auto& entry : fs::directory_iterator(dir, ec)) {
+            if (ec) break;
+            if (entry.is_regular_file(ec) && entry.path().extension() == ".onnx") {
+                return entry.path().string();
+            }
+        }
+    }
     return {};
+}
+
+// Compute stereo complex STFT matching PyTorch torch.stft(center=True, normalized=True, Hann periodic).
+// Output layout: [1, 4, freqBins, timeFrames] -> channel order (L_re, L_im, R_re, R_im).
+void computeStereoStft(const float* inPlanar2xSeg,
+                       size_t segLen,
+                       size_t nFft,
+                       size_t hop,
+                       size_t outFreqBins,
+                       size_t outTimeFrames,
+                       std::vector<float>& outStft) {
+    const size_t nFreqFull = nFft / 2 + 1;
+    const size_t pad = nFft / 2;
+    const size_t freqCopy = std::min(outFreqBins, nFreqFull);
+    const double normScale = 1.0 / std::sqrt(static_cast<double>(nFft));
+
+    outStft.assign(4 * outFreqBins * outTimeFrames, 0.0f);
+
+    std::vector<double> win(nFft);
+    for (size_t i = 0; i < nFft; ++i) {
+        win[i] = 0.5 * (1.0 - std::cos(2.0 * kPi * static_cast<double>(i) / static_cast<double>(nFft)));
+    }
+
+    double* inBuf = nullptr;
+    fftw_complex* outBuf = nullptr;
+    fftw_plan plan = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(fftwPlanMutex());
+        inBuf = fftw_alloc_real(nFft);
+        outBuf = fftw_alloc_complex(nFreqFull);
+        plan = fftw_plan_dft_r2c_1d(static_cast<int>(nFft), inBuf, outBuf, FFTW_ESTIMATE);
+    }
+    if (!inBuf || !outBuf || !plan) {
+        std::lock_guard<std::mutex> lk(fftwPlanMutex());
+        if (plan) fftw_destroy_plan(plan);
+        if (inBuf) fftw_free(inBuf);
+        if (outBuf) fftw_free(outBuf);
+        return;
+    }
+
+    for (size_t ch = 0; ch < 2; ++ch) {
+        const float* src = inPlanar2xSeg + ch * segLen;
+        for (size_t t = 0; t < outTimeFrames; ++t) {
+            const int64_t base = static_cast<int64_t>(t * hop) - static_cast<int64_t>(pad);
+            for (size_t i = 0; i < nFft; ++i) {
+                const size_t idx = reflectIndex(base + static_cast<int64_t>(i), segLen);
+                inBuf[i] = static_cast<double>(src[idx]) * win[i];
+            }
+            fftw_execute(plan);
+            const size_t rePlane = (ch * 2 + 0) * outFreqBins * outTimeFrames;
+            const size_t imPlane = (ch * 2 + 1) * outFreqBins * outTimeFrames;
+            for (size_t f = 0; f < freqCopy; ++f) {
+                outStft[rePlane + f * outTimeFrames + t] = static_cast<float>(outBuf[f][0] * normScale);
+                outStft[imPlane + f * outTimeFrames + t] = static_cast<float>(outBuf[f][1] * normScale);
+            }
+        }
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(fftwPlanMutex());
+        fftw_destroy_plan(plan);
+        fftw_free(inBuf);
+        fftw_free(outBuf);
+    }
+}
+
+struct CachedOrtRuntime {
+    void* dlHandle = nullptr;
+    const OrtApi* ort = nullptr;
+    OrtEnv* env = nullptr;
+    OrtSessionOptions* opts = nullptr;
+    OrtSession* session = nullptr;
+    OrtMemoryInfo* memInfo = nullptr;
+    OrtAllocator* alloc = nullptr;
+
+    std::string moduleDir;
+    std::string modelPath;
+    bool useDiscreteGpu = false;
+    std::string providerName = "CPU";
+
+    std::string waveInputName;
+    std::string stftInputName;
+    bool hasStftInput = false;
+    size_t stftFreqBins = 2048;
+    size_t stftTimeFrames = 0;
+    size_t nFft = 4096;
+    size_t stftHop = 1024;
+    std::string outputName;
+    size_t segLen = kDefaultSegment;
+    size_t numStems = 4;
+
+    bool matches(const std::string& mod, const std::string& model, bool gpu) const {
+        return session && moduleDir == mod && modelPath == model && useDiscreteGpu == gpu;
+    }
+
+    void release() {
+        if (ort) {
+            if (memInfo) ort->ReleaseMemoryInfo(memInfo);
+            if (session) ort->ReleaseSession(session);
+            if (opts) ort->ReleaseSessionOptions(opts);
+            if (env) ort->ReleaseEnv(env);
+        }
+        memInfo = nullptr;
+        session = nullptr;
+        opts = nullptr;
+        env = nullptr;
+        ort = nullptr;
+        if (dlHandle) {
+            dlclose(dlHandle);
+            dlHandle = nullptr;
+        }
+        moduleDir.clear();
+        modelPath.clear();
+        waveInputName.clear();
+        stftInputName.clear();
+        outputName.clear();
+        hasStftInput = false;
+    }
+};
+
+CachedOrtRuntime g_cachedOrt;
+std::string g_activeProvider = "CPU";
+
+bool hasProvider(const char* target, char** list, int count) {
+    if (!target || !list) return false;
+    for (int i = 0; i < count; ++i) {
+        if (list[i] && std::strcmp(list[i], target) == 0) return true;
+    }
+    return false;
+}
+
+// Assumes g_ortMutex is held by caller.
+bool ensureWarmOrtSession(const std::string& moduleDir,
+                          const std::string& ortPath,
+                          const std::string& modelPath,
+                          bool useDiscreteGpu,
+                          std::string* error) {
+    if (g_cachedOrt.matches(moduleDir, modelPath, useDiscreteGpu)) {
+        return true;
+    }
+
+    g_cachedOrt.release();
+
+    void* handle = dlopen(ortPath.c_str(), RTLD_LAZY | RTLD_LOCAL);
+    if (!handle) {
+        if (error) *error = std::string("dlopen libonnxruntime.so failed: ") + (dlerror() ? dlerror() : "unknown");
+        return false;
+    }
+
+    using OrtGetApiBaseFn = const OrtApiBase* (*)(void);
+    auto getApiBase = reinterpret_cast<OrtGetApiBaseFn>(dlsym(handle, "OrtGetApiBase"));
+    if (!getApiBase) {
+        dlclose(handle);
+        if (error) *error = "OrtGetApiBase symbol missing in libonnxruntime.so.";
+        return false;
+    }
+
+    const OrtApi* ort = getApiBase()->GetApi(17);
+    if (!ort) ort = getApiBase()->GetApi(ORT_API_VERSION);
+    if (!ort) {
+        dlclose(handle);
+        if (error) *error = "Unsupported ONNX Runtime C API version.";
+        return false;
+    }
+
+    g_cachedOrt.dlHandle = handle;
+    g_cachedOrt.ort = ort;
+
+    auto checkStatus = [&](OrtStatus* st) -> bool {
+        if (!st) return true;
+        if (error) *error = ort->GetErrorMessage(st);
+        ort->ReleaseStatus(st);
+        return false;
+    };
+    auto freeOrtStr = [&](char*& ptr) {
+        if (!ptr || !g_cachedOrt.alloc) return;
+        if (OrtStatus* st = ort->AllocatorFree(g_cachedOrt.alloc, ptr)) ort->ReleaseStatus(st);
+        ptr = nullptr;
+    };
+
+    if (!checkStatus(ort->CreateEnv(ORT_LOGGING_LEVEL_WARNING, "harmonious-remix", &g_cachedOrt.env))
+        || !checkStatus(ort->CreateSessionOptions(&g_cachedOrt.opts))
+        || !checkStatus(ort->SetIntraOpNumThreads(g_cachedOrt.opts, 0))
+        || !checkStatus(ort->SetSessionGraphOptimizationLevel(g_cachedOrt.opts, ORT_ENABLE_EXTENDED))) {
+        g_cachedOrt.release();
+        return false;
+    }
+
+    // Attempt discrete GPU Execution Provider attachment (CUDA -> ROCm -> CPU fallback)
+    std::string chosenProvider = "CPU";
+    if (useDiscreteGpu) {
+        char** provList = nullptr;
+        int provCount = 0;
+        if (OrtStatus* st = ort->GetAvailableProviders(&provList, &provCount)) {
+            ort->ReleaseStatus(st);
+            provList = nullptr;
+            provCount = 0;
+        }
+        const GpuInfo gpu = StemSeparator::detectDiscreteGpu();
+        bool gpuAttached = false;
+
+        if (ort->SessionOptionsAppendExecutionProvider_CUDA
+            && (hasProvider("CUDAExecutionProvider", provList, provCount) || gpu.hasCudaDevice)) {
+            OrtCUDAProviderOptions cudaOpts{};
+            cudaOpts.device_id = 0;
+            cudaOpts.cudnn_conv_algo_search = OrtCudnnConvAlgoSearchHeuristic;
+            if (OrtStatus* st = ort->SessionOptionsAppendExecutionProvider_CUDA(g_cachedOrt.opts, &cudaOpts)) {
+                ort->ReleaseStatus(st);
+            } else {
+                chosenProvider = "CUDA";
+                gpuAttached = true;
+            }
+        }
+        if (!gpuAttached && ort->SessionOptionsAppendExecutionProvider_ROCM
+            && (hasProvider("ROCMExecutionProvider", provList, provCount) || gpu.hasRocmDevice)) {
+            OrtROCMProviderOptions rocmOpts{};
+            rocmOpts.device_id = 0;
+            if (OrtStatus* st = ort->SessionOptionsAppendExecutionProvider_ROCM(g_cachedOrt.opts, &rocmOpts)) {
+                ort->ReleaseStatus(st);
+            } else {
+                chosenProvider = "ROCm";
+                gpuAttached = true;
+            }
+        }
+        if (provList) {
+            if (OrtStatus* st = ort->ReleaseAvailableProviders(provList, provCount)) ort->ReleaseStatus(st);
+        }
+        if (!gpuAttached) {
+            chosenProvider = "CPU (no GPU EP in module)";
+        }
+    }
+
+    if (!checkStatus(ort->CreateSession(g_cachedOrt.env, modelPath.c_str(), g_cachedOrt.opts, &g_cachedOrt.session))
+        || !checkStatus(ort->CreateCpuMemoryInfo(OrtArenaAllocator, OrtMemTypeDefault, &g_cachedOrt.memInfo))
+        || !checkStatus(ort->GetAllocatorWithDefaultOptions(&g_cachedOrt.alloc))) {
+        g_cachedOrt.release();
+        return false;
+    }
+
+    // Inspect inputs (1 = waveform only, 2 = waveform + STFT)
+    size_t inCount = 0;
+    if (!checkStatus(ort->SessionGetInputCount(g_cachedOrt.session, &inCount)) || inCount == 0) {
+        g_cachedOrt.release();
+        if (error && error->empty()) *error = "ONNX model has no inputs.";
+        return false;
+    }
+
+    for (size_t i = 0; i < inCount; ++i) {
+        char* name = nullptr;
+        if (!checkStatus(ort->SessionGetInputName(g_cachedOrt.session, i, g_cachedOrt.alloc, &name))) {
+            g_cachedOrt.release();
+            return false;
+        }
+        std::string nameStr = name ? name : "";
+        freeOrtStr(name);
+
+        OrtTypeInfo* ti = nullptr;
+        size_t rank = 0;
+        std::vector<int64_t> dims;
+        if (OrtStatus* st = ort->SessionGetInputTypeInfo(g_cachedOrt.session, i, &ti)) {
+            ort->ReleaseStatus(st);
+        } else if (ti) {
+            const OrtTensorTypeAndShapeInfo* si = nullptr;
+            if (OrtStatus* st2 = ort->CastTypeInfoToTensorInfo(ti, &si)) {
+                ort->ReleaseStatus(st2);
+            } else if (si) {
+                if (OrtStatus* st3 = ort->GetDimensionsCount(si, &rank)) {
+                    ort->ReleaseStatus(st3);
+                    rank = 0;
+                } else {
+                    dims.resize(rank, 0);
+                    if (OrtStatus* st4 = ort->GetDimensions(si, dims.data(), rank)) {
+                        ort->ReleaseStatus(st4);
+                    }
+                }
+            }
+            ort->ReleaseTypeInfo(ti);
+        }
+
+        if (rank == 4) {
+            g_cachedOrt.hasStftInput = true;
+            g_cachedOrt.stftInputName = nameStr;
+            if (dims.size() >= 4) {
+                if (dims[2] > 0) g_cachedOrt.stftFreqBins = static_cast<size_t>(dims[2]);
+                if (dims[3] > 0) g_cachedOrt.stftTimeFrames = static_cast<size_t>(dims[3]);
+            }
+        } else if (g_cachedOrt.waveInputName.empty()) {
+            g_cachedOrt.waveInputName = nameStr;
+            if (dims.size() == 3 && dims[2] > 0) {
+                g_cachedOrt.segLen = static_cast<size_t>(dims[2]);
+            }
+        }
+    }
+
+    if (g_cachedOrt.waveInputName.empty()) {
+        g_cachedOrt.release();
+        if (error) *error = "Could not locate waveform input tensor in ONNX model.";
+        return false;
+    }
+
+    // Inspect primary output tensor shape: [1, numStems(4|6), 2, segLen]
+    char* outName = nullptr;
+    if (!checkStatus(ort->SessionGetOutputName(g_cachedOrt.session, 0, g_cachedOrt.alloc, &outName))) {
+        g_cachedOrt.release();
+        return false;
+    }
+    g_cachedOrt.outputName = outName ? outName : "";
+    freeOrtStr(outName);
+
+    g_cachedOrt.numStems = 4;
+    OrtTypeInfo* outTi = nullptr;
+    if (OrtStatus* st = ort->SessionGetOutputTypeInfo(g_cachedOrt.session, 0, &outTi)) {
+        ort->ReleaseStatus(st);
+    } else if (outTi) {
+        const OrtTensorTypeAndShapeInfo* si = nullptr;
+        if (OrtStatus* st2 = ort->CastTypeInfoToTensorInfo(outTi, &si)) {
+            ort->ReleaseStatus(st2);
+        } else if (si) {
+            size_t rank = 0;
+            if (OrtStatus* st3 = ort->GetDimensionsCount(si, &rank)) {
+                ort->ReleaseStatus(st3);
+            } else if (rank == 4) {
+                int64_t dims[4] = {};
+                if (OrtStatus* st4 = ort->GetDimensions(si, dims, 4)) {
+                    ort->ReleaseStatus(st4);
+                } else {
+                    if (dims[1] == 6 || dims[1] == 4) g_cachedOrt.numStems = static_cast<size_t>(dims[1]);
+                    if (dims[3] > 0) g_cachedOrt.segLen = static_cast<size_t>(dims[3]);
+                }
+            }
+        }
+        ort->ReleaseTypeInfo(outTi);
+    }
+
+    if (g_cachedOrt.hasStftInput && g_cachedOrt.stftTimeFrames == 0) {
+        g_cachedOrt.stftTimeFrames = g_cachedOrt.segLen / g_cachedOrt.stftHop + 1;
+    }
+
+    g_cachedOrt.moduleDir = moduleDir;
+    g_cachedOrt.modelPath = modelPath;
+    g_cachedOrt.useDiscreteGpu = useDiscreteGpu;
+    g_cachedOrt.providerName = chosenProvider;
+    g_activeProvider = chosenProvider;
+    return true;
 }
 } // namespace
 
@@ -136,6 +538,8 @@ int64_t StemSeparator::enforceCacheLimit(const std::string& cacheRoot, int64_t m
     int64_t total = 0;
     for (const auto& entry : fs::directory_iterator(cacheRoot, ec)) {
         if (!entry.is_directory(ec)) continue;
+        const std::string name = entry.path().filename().string();
+        if (!name.empty() && name[0] == '.') continue; // Skip active temp write directories
         DirEntry de;
         de.path = entry.path();
         de.mtime = entry.last_write_time(ec);
@@ -160,6 +564,67 @@ int64_t StemSeparator::enforceCacheLimit(const std::string& cacheRoot, int64_t m
 
 bool StemSeparator::moduleAvailable(const std::string& moduleDir) {
     return !resolveOrtLibPath(moduleDir).empty() && !resolveModelPath(moduleDir).empty();
+}
+
+GpuInfo StemSeparator::detectDiscreteGpu() {
+    GpuInfo info;
+    std::error_code ec;
+    bool foundNvidia = false;
+    bool foundAmd = false;
+
+    const fs::path drmDir("/sys/class/drm");
+    if (fs::is_directory(drmDir, ec)) {
+        for (const auto& entry : fs::directory_iterator(drmDir, ec)) {
+            if (ec) { ec.clear(); continue; }
+            const std::string nm = entry.path().filename().string();
+            if (nm.rfind("card", 0) != 0 || nm.find('-') != std::string::npos) continue;
+            const fs::path vendorPath = entry.path() / "device" / "vendor";
+            std::ifstream vf(vendorPath);
+            if (!vf) continue;
+            std::string vendor;
+            vf >> vendor;
+            std::transform(vendor.begin(), vendor.end(), vendor.begin(), ::tolower);
+            if (vendor == "0x10de") foundNvidia = true;
+            else if (vendor == "0x1002") foundAmd = true;
+        }
+    }
+
+    const bool hasNvidiaDev = fs::exists("/dev/nvidia0", ec);
+    const bool hasKfdDev = fs::exists("/dev/kfd", ec);
+
+    if (foundNvidia) {
+        info.available = true;
+        info.vendor = "NVIDIA";
+        info.hasCudaDevice = hasNvidiaDev || true; // sysfs confirmed NVIDIA GPU
+        info.name = hasNvidiaDev ? "NVIDIA Discrete GPU (CUDA)" : "NVIDIA Discrete GPU (CUDA driver check)";
+    } else if (foundAmd) {
+        info.available = true;
+        info.vendor = "AMD";
+        info.hasRocmDevice = hasKfdDev;
+        info.name = hasKfdDev ? "AMD Discrete GPU (ROCm)" : "AMD GPU (ROCm /dev/kfd unavailable)";
+    } else if (hasNvidiaDev) {
+        info.available = true;
+        info.vendor = "NVIDIA";
+        info.hasCudaDevice = true;
+        info.name = "NVIDIA Discrete GPU (CUDA)";
+    } else if (hasKfdDev) {
+        info.available = true;
+        info.vendor = "AMD";
+        info.hasRocmDevice = true;
+        info.name = "AMD Discrete GPU (ROCm)";
+    }
+    return info;
+}
+
+std::string StemSeparator::activeExecutionProvider() {
+    std::lock_guard<std::mutex> lk(g_ortMutex);
+    return g_activeProvider;
+}
+
+void StemSeparator::releaseSessionCache() {
+    std::lock_guard<std::mutex> lk(g_ortMutex);
+    g_cachedOrt.release();
+    g_activeProvider = "CPU";
 }
 
 bool StemSeparator::writeFlacStereo24(const std::string& outPath,
@@ -256,7 +721,6 @@ bool StemSeparator::writeFlacStereo24(const std::string& outPath,
         for (int i = 0; i < n; ++i) {
             for (int c = 0; c < 2; ++c) {
                 const double s = std::clamp(interleaved[(pos + i) * 2 + c], -1.0, 1.0);
-                // S32 container carrying exact 24-bit PCM shifted left by 8 bits
                 const int32_t q24 = static_cast<int32_t>(std::llround(s * 8388607.0));
                 dst[i * 2 + c] = q24 << 8;
             }
@@ -325,10 +789,170 @@ bool StemSeparator::writeWavStereo24(const std::string& outPath,
     return f.good();
 }
 
+bool StemSeparator::runNormalizedOverlapAdd(
+    const std::vector<double>& stereoInterleaved,
+    size_t segLen,
+    size_t numStems,
+    const SeparationOptions& opts,
+    const std::function<bool(const float*, size_t, float*, size_t, size_t, size_t)>& chunkFn,
+    std::array<std::vector<double>, 4>& outFourStems,
+    std::atomic<bool>& cancel,
+    std::string* error) {
+    const size_t totalFrames = stereoInterleaved.size() / 2;
+    if (totalFrames == 0 || segLen == 0 || (numStems != 4 && numStems != 6) || !chunkFn) {
+        if (error) *error = "Invalid parameters for overlap-add separation.";
+        return false;
+    }
+
+    // 1. Demucs zero-mean, unit-std normalization computed on mono reference
+    double mean = 0.0;
+    for (size_t i = 0; i < totalFrames; ++i) {
+        mean += 0.5 * (stereoInterleaved[i * 2 + 0] + stereoInterleaved[i * 2 + 1]);
+    }
+    mean /= static_cast<double>(totalFrames);
+
+    double var = 0.0;
+    for (size_t i = 0; i < totalFrames; ++i) {
+        const double d = 0.5 * (stereoInterleaved[i * 2 + 0] + stereoInterleaved[i * 2 + 1]) - mean;
+        var += d * d;
+    }
+    const double stdVal = std::sqrt(var / static_cast<double>(totalFrames));
+    const double stdSafe = std::max(stdVal, 1e-5);
+
+    std::vector<double> normStereo(totalFrames * 2);
+    for (size_t k = 0; k < totalFrames * 2; ++k) {
+        normStereo[k] = (stereoInterleaved[k] - mean) / stdSafe;
+    }
+
+    // 2. Strictly positive Demucs power-triangular window (never zero at chunk edges!)
+    const double tPower = std::clamp(opts.transitionPower, 0.5, 4.0);
+    std::vector<double> win(segLen);
+    double maxW = 0.0;
+    for (size_t i = 0; i < segLen; ++i) {
+        const double d = static_cast<double>(std::min(i + 1, segLen - i));
+        const double w = std::pow(d, tPower);
+        win[i] = w;
+        if (w > maxW) maxW = w;
+    }
+    if (maxW > 0.0) {
+        for (double& w : win) w /= maxW;
+    }
+
+    const double overlap = std::clamp(opts.overlap, 0.10, 0.50);
+    const size_t hop = std::max<size_t>(1, static_cast<size_t>(std::llround(static_cast<double>(segLen) * (1.0 - overlap))));
+    const size_t basePad = std::min(segLen / 4, totalFrames > 1 ? totalFrames - 1 : 0);
+
+    // 3. Deterministic shift offsets for optional multi-shift averaging
+    const int shifts = std::clamp(opts.shifts, 0, 2);
+    std::vector<size_t> shiftOffsets;
+    if (shifts == 0) shiftOffsets = {0};
+    else if (shifts == 1) shiftOffsets = {0, std::max<size_t>(1, segLen / 11)};
+    else shiftOffsets = {0, std::max<size_t>(1, segLen / 13), std::max<size_t>(1, segLen / 7)};
+
+    // Count total chunks across all shift passes for smooth progress reporting
+    size_t totalChunksAll = 0;
+    for (size_t sh : shiftOffsets) {
+        const size_t pLen = totalFrames + 2 * (basePad + sh);
+        if (pLen <= segLen) {
+            totalChunksAll += 1;
+        } else {
+            size_t c = 0;
+            for (size_t pos = 0; pos + segLen < pLen; pos += hop) ++c;
+            totalChunksAll += (c + 1); // Include final tail-aligned chunk
+        }
+    }
+
+    std::vector<std::vector<double>> finalRaw(numStems);
+    for (auto& s : finalRaw) s.assign(totalFrames * 2, 0.0);
+
+    std::vector<float> inPlanar(2 * segLen, 0.0f);
+    std::vector<float> outPlanar(numStems * 2 * segLen, 0.0f);
+    size_t globalChunkIdx = 0;
+
+    for (size_t sh : shiftOffsets) {
+        const size_t pad = basePad + sh;
+        const size_t pLen = totalFrames + 2 * pad;
+
+        std::vector<double> padded(pLen * 2);
+        for (size_t i = 0; i < pLen; ++i) {
+            const size_t srcIdx = reflectIndex(static_cast<int64_t>(i) - static_cast<int64_t>(pad), totalFrames);
+            padded[i * 2 + 0] = normStereo[srcIdx * 2 + 0];
+            padded[i * 2 + 1] = normStereo[srcIdx * 2 + 1];
+        }
+
+        std::vector<std::vector<double>> shiftAcc(numStems);
+        for (auto& s : shiftAcc) s.assign(pLen * 2, 0.0);
+        std::vector<double> weightAcc(pLen, 0.0);
+
+        std::vector<size_t> starts;
+        if (pLen <= segLen) {
+            starts.push_back(0);
+        } else {
+            for (size_t pos = 0; pos + segLen < pLen; pos += hop) {
+                starts.push_back(pos);
+            }
+            starts.push_back(pLen - segLen);
+        }
+
+        for (size_t start : starts) {
+            if (cancel.load(std::memory_order_relaxed)) {
+                if (error) *error = "Cancelled.";
+                return false;
+            }
+            std::fill(inPlanar.begin(), inPlanar.end(), 0.0f);
+            const size_t validN = std::min(segLen, pLen - start);
+            for (size_t i = 0; i < validN; ++i) {
+                inPlanar[i] = static_cast<float>(padded[(start + i) * 2 + 0]);
+                inPlanar[segLen + i] = static_cast<float>(padded[(start + i) * 2 + 1]);
+            }
+
+            if (!chunkFn(inPlanar.data(), segLen, outPlanar.data(), numStems, globalChunkIdx, totalChunksAll)) {
+                return false;
+            }
+            ++globalChunkIdx;
+
+            for (size_t i = 0; i < validN; ++i) {
+                const double w = win[i];
+                weightAcc[start + i] += w;
+                for (size_t s = 0; s < numStems; ++s) {
+                    const float* lPtr = outPlanar.data() + (s * 2 + 0) * segLen;
+                    const float* rPtr = outPlanar.data() + (s * 2 + 1) * segLen;
+                    shiftAcc[s][(start + i) * 2 + 0] += static_cast<double>(lPtr[i]) * w;
+                    shiftAcc[s][(start + i) * 2 + 1] += static_cast<double>(rPtr[i]) * w;
+                }
+            }
+        }
+
+        // Crop [pad, pad + totalFrames), normalize by overlap weight, accumulate shift average
+        for (size_t i = 0; i < totalFrames; ++i) {
+            const size_t pi = pad + i;
+            const double invW = (weightAcc[pi] > 1e-12) ? (1.0 / weightAcc[pi]) : 1.0;
+            for (size_t s = 0; s < numStems; ++s) {
+                finalRaw[s][i * 2 + 0] += shiftAcc[s][pi * 2 + 0] * invW;
+                finalRaw[s][i * 2 + 1] += shiftAcc[s][pi * 2 + 1] * invW;
+            }
+        }
+    }
+
+    // 4. Average shifts, rescale by stdSafe + mean/numStems, fold 6-stem -> 4-stem
+    const double invShifts = 1.0 / static_cast<double>(shiftOffsets.size());
+    const double meanShare = mean / static_cast<double>(numStems);
+    for (auto& s : outFourStems) s.assign(totalFrames * 2, 0.0);
+
+    for (size_t s = 0; s < numStems; ++s) {
+        const size_t dstLane = (s < 4) ? s : 2; // Fold guitar(4) & piano(5) into other(2)
+        for (size_t k = 0; k < totalFrames * 2; ++k) {
+            outFourStems[dstLane][k] += (finalRaw[s][k] * invShifts) * stdSafe + meanShare;
+        }
+    }
+    return true;
+}
+
 bool StemSeparator::separateTrack(const std::string& trackPath,
                                   const std::string& moduleDir,
                                   const std::string& cacheRoot,
                                   int64_t maxCacheBytes,
+                                  const SeparationOptions& opts,
                                   StemSet& outStems,
                                   const std::function<void(double, const std::string&)>& progress,
                                   std::atomic<bool>& cancel,
@@ -402,212 +1026,146 @@ bool StemSeparator::separateTrack(const std::string& trackPath,
     }
     const size_t totalFrames = stereo44.size() / 2;
 
-    // 2. Dynamically load ONNX Runtime C API via dlopen
-    if (progress) progress(0.10, "Loading ONNX Runtime...");
-    void* handle = dlopen(ortPath.c_str(), RTLD_LAZY | RTLD_LOCAL);
-    if (!handle) {
-        if (error) *error = std::string("dlopen libonnxruntime.so failed: ") + (dlerror() ? dlerror() : "unknown");
-        return false;
-    }
-    auto cleanupLib = [&]() { dlclose(handle); };
-
-    using OrtGetApiBaseFn = const OrtApiBase* (*)(void);
-    auto getApiBase = reinterpret_cast<OrtGetApiBaseFn>(dlsym(handle, "OrtGetApiBase"));
-    if (!getApiBase) {
-        cleanupLib();
-        if (error) *error = "OrtGetApiBase symbol missing in libonnxruntime.so.";
-        return false;
-    }
-    const OrtApi* ort = getApiBase()->GetApi(17);
-    if (!ort) ort = getApiBase()->GetApi(ORT_API_VERSION);
-    if (!ort) {
-        cleanupLib();
-        if (error) *error = "Unsupported ONNX Runtime C API version.";
-        return false;
-    }
-
-    OrtEnv* env = nullptr;
-    OrtSessionOptions* opts = nullptr;
-    OrtSession* session = nullptr;
-    OrtMemoryInfo* memInfo = nullptr;
-    OrtAllocator* alloc = nullptr;
-
-    auto checkStatus = [&](OrtStatus* st) -> bool {
-        if (!st) return true;
-        if (error) *error = ort->GetErrorMessage(st);
-        ort->ReleaseStatus(st);
-        return false;
-    };
-    auto freeOrtStr = [&](char*& ptr) {
-        if (!ptr || !alloc) return;
-        if (OrtStatus* st = ort->AllocatorFree(alloc, ptr)) ort->ReleaseStatus(st);
-        ptr = nullptr;
-    };
-
-    auto cleanupOrt = [&]() {
-        if (memInfo) ort->ReleaseMemoryInfo(memInfo);
-        if (session) ort->ReleaseSession(session);
-        if (opts) ort->ReleaseSessionOptions(opts);
-        if (env) ort->ReleaseEnv(env);
-        cleanupLib();
-    };
-
-    if (!checkStatus(ort->CreateEnv(ORT_LOGGING_LEVEL_WARNING, "harmonious-remix", &env))
-        || !checkStatus(ort->CreateSessionOptions(&opts))
-        || !checkStatus(ort->SetIntraOpNumThreads(opts, 0))
-        || !checkStatus(ort->SetSessionGraphOptimizationLevel(opts, ORT_ENABLE_EXTENDED))
-        || !checkStatus(ort->CreateSession(env, modelPath.c_str(), opts, &session))
-        || !checkStatus(ort->CreateCpuMemoryInfo(OrtArenaAllocator, OrtMemTypeDefault, &memInfo))
-        || !checkStatus(ort->GetAllocatorWithDefaultOptions(&alloc))) {
-        cleanupOrt();
-        return false;
-    }
-
-    char* inputName = nullptr;
-    char* outputName = nullptr;
-    if (!checkStatus(ort->SessionGetInputName(session, 0, alloc, &inputName))
-        || !checkStatus(ort->SessionGetOutputName(session, 0, alloc, &outputName))) {
-        freeOrtStr(inputName);
-        freeOrtStr(outputName);
-        cleanupOrt();
-        return false;
-    }
-
-    // 3. Determine segment length (default 343980 for htdemucs)
-    size_t segLen = kDefaultSegment;
-    OrtTypeInfo* inTypeInfo = nullptr;
-    if (ort->SessionGetInputTypeInfo(session, 0, &inTypeInfo) == nullptr && inTypeInfo) {
-        const OrtTensorTypeAndShapeInfo* shapeInfo = nullptr;
-        if (ort->CastTypeInfoToTensorInfo(inTypeInfo, &shapeInfo) == nullptr && shapeInfo) {
-            size_t dimCount = 0;
-            if (ort->GetDimensionsCount(shapeInfo, &dimCount) == nullptr && dimCount == 3) {
-                int64_t dims[3] = {};
-                if (ort->GetDimensions(shapeInfo, dims, 3) == nullptr && dims[2] > 0) {
-                    segLen = static_cast<size_t>(dims[2]);
-                }
-            }
-        }
-        ort->ReleaseTypeInfo(inTypeInfo);
-    }
-
-    // 4. Overlap-add 4-stem inference (25% overlap, Hann window)
-    const size_t hop = std::max<size_t>(1, segLen * 3 / 4);
-    const size_t numChunks = (totalFrames <= segLen) ? 1 : ((totalFrames - segLen + hop - 1) / hop + 1);
-
-    std::vector<float> win(segLen);
-    for (size_t i = 0; i < segLen; ++i) {
-        win[i] = static_cast<float>(0.5 * (1.0 - std::cos(2.0 * kPi * i / (segLen - 1))));
-    }
-
-    // Output stems in htdemucs order: 0=drums, 1=bass, 2=other, 3=vocals
+    // 2. Acquire warm ORT session (reused across tracks unless module/model/GPU setting changes)
+    if (progress) progress(0.10, opts.useDiscreteGpu ? "Initializing ONNX Runtime (GPU)..." : "Initializing ONNX Runtime (CPU)...");
     std::array<std::vector<double>, 4> stemsAcc;
-    for (auto& v : stemsAcc) v.assign(totalFrames * 2, 0.0);
-    std::vector<double> weightAcc(totalFrames, 0.0);
-
-    std::vector<float> inTensorData(2 * segLen, 0.0f);
-    const int64_t inShape[3] = {1, 2, static_cast<int64_t>(segLen)};
-    const char* inNames[1] = {inputName};
-    const char* outNames[1] = {outputName};
-
-    for (size_t ci = 0; ci < numChunks; ++ci) {
-        if (cancel.load()) {
-            freeOrtStr(inputName);
-            freeOrtStr(outputName);
-            cleanupOrt();
-            if (error) *error = "Cancelled.";
+    std::string providerLabel;
+    {
+        std::lock_guard<std::mutex> ortLk(g_ortMutex);
+        if (!ensureWarmOrtSession(moduleDir, ortPath, modelPath, opts.useDiscreteGpu, error)) {
             return false;
         }
-        if (progress) {
-            progress(0.12 + 0.78 * (static_cast<double>(ci) / static_cast<double>(numChunks)),
-                     "Separating stems (" + std::to_string(ci + 1) + "/" + std::to_string(numChunks) + ")...");
-        }
+        providerLabel = g_cachedOrt.providerName;
+        const OrtApi* ort = g_cachedOrt.ort;
+        const size_t segLen = g_cachedOrt.segLen;
+        const size_t numStems = g_cachedOrt.numStems;
 
-        const size_t start = ci * hop;
-        std::fill(inTensorData.begin(), inTensorData.end(), 0.0f);
-        for (size_t i = 0; i < segLen && (start + i) < totalFrames; ++i) {
-            inTensorData[i] = static_cast<float>(stereo44[(start + i) * 2 + 0]);
-            inTensorData[segLen + i] = static_cast<float>(stereo44[(start + i) * 2 + 1]);
-        }
-
-        OrtValue* inTensor = nullptr;
-        OrtValue* outTensor = nullptr;
-        if (!checkStatus(ort->CreateTensorWithDataAsOrtValue(
-                memInfo, inTensorData.data(), inTensorData.size() * sizeof(float),
-                inShape, 3, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &inTensor))
-            || !checkStatus(ort->Run(session, nullptr, inNames, &inTensor, 1, outNames, 1, &outTensor))) {
-            if (inTensor) ort->ReleaseValue(inTensor);
-            if (outTensor) ort->ReleaseValue(outTensor);
-            freeOrtStr(inputName);
-            freeOrtStr(outputName);
-            cleanupOrt();
+        auto checkStatus = [&](OrtStatus* st) -> bool {
+            if (!st) return true;
+            if (error) *error = ort->GetErrorMessage(st);
+            ort->ReleaseStatus(st);
             return false;
-        }
+        };
 
-        float* outData = nullptr;
-        if (!checkStatus(ort->GetTensorMutableData(outTensor, reinterpret_cast<void**>(&outData)))) {
-            ort->ReleaseValue(inTensor);
-            ort->ReleaseValue(outTensor);
-            freeOrtStr(inputName);
-            freeOrtStr(outputName);
-            cleanupOrt();
-            return false;
-        }
+        std::vector<float> stftData;
+        const int64_t waveShape[3] = {1, 2, static_cast<int64_t>(segLen)};
+        const int64_t stftShape[4] = {
+            1, 4,
+            static_cast<int64_t>(g_cachedOrt.stftFreqBins),
+            static_cast<int64_t>(g_cachedOrt.stftTimeFrames)
+        };
+        const char* outNames[1] = {g_cachedOrt.outputName.c_str()};
 
-        // Accumulate [1, 4, 2, segLen] -> stemsAcc[s][frame*2 + ch]
-        const size_t validN = std::min(segLen, totalFrames - start);
-        for (size_t i = 0; i < validN; ++i) {
-            const double w = win[i];
-            weightAcc[start + i] += w;
-            for (size_t s = 0; s < 4; ++s) {
-                const float* lPtr = outData + (s * 2 + 0) * segLen;
-                const float* rPtr = outData + (s * 2 + 1) * segLen;
-                stemsAcc[s][(start + i) * 2 + 0] += static_cast<double>(lPtr[i]) * w;
-                stemsAcc[s][(start + i) * 2 + 1] += static_cast<double>(rPtr[i]) * w;
-            }
-        }
+        const bool ok = runNormalizedOverlapAdd(
+            stereo44, segLen, numStems, opts,
+            [&](const float* inPlanar, size_t curSegLen, float* outPlanar, size_t curStems, size_t cIdx, size_t cTotal) -> bool {
+                if (progress) {
+                    const double frac = cTotal > 0 ? (static_cast<double>(cIdx) / static_cast<double>(cTotal)) : 0.0;
+                    progress(0.12 + 0.78 * frac,
+                             "[" + providerLabel + "] Separating (" + std::to_string(cIdx + 1) + "/" + std::to_string(cTotal) + ")...");
+                }
 
-        ort->ReleaseValue(inTensor);
-        ort->ReleaseValue(outTensor);
+                OrtValue* waveTensor = nullptr;
+                OrtValue* stftTensor = nullptr;
+                OrtValue* outTensor = nullptr;
+
+                if (!checkStatus(ort->CreateTensorWithDataAsOrtValue(
+                        g_cachedOrt.memInfo, const_cast<float*>(inPlanar), 2 * curSegLen * sizeof(float),
+                        waveShape, 3, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &waveTensor))) {
+                    return false;
+                }
+
+                const char* inNames[2] = {g_cachedOrt.waveInputName.c_str(), g_cachedOrt.stftInputName.c_str()};
+                const OrtValue* inValues[2] = {waveTensor, nullptr};
+                size_t inCount = 1;
+
+                if (g_cachedOrt.hasStftInput) {
+                    computeStereoStft(inPlanar, curSegLen, g_cachedOrt.nFft, g_cachedOrt.stftHop,
+                                      g_cachedOrt.stftFreqBins, g_cachedOrt.stftTimeFrames, stftData);
+                    if (!checkStatus(ort->CreateTensorWithDataAsOrtValue(
+                            g_cachedOrt.memInfo, stftData.data(), stftData.size() * sizeof(float),
+                            stftShape, 4, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &stftTensor))) {
+                        ort->ReleaseValue(waveTensor);
+                        return false;
+                    }
+                    inValues[1] = stftTensor;
+                    inCount = 2;
+                }
+
+                const bool runOk = checkStatus(ort->Run(
+                    g_cachedOrt.session, nullptr, inNames, inValues, inCount, outNames, 1, &outTensor));
+                if (!runOk) {
+                    ort->ReleaseValue(waveTensor);
+                    if (stftTensor) ort->ReleaseValue(stftTensor);
+                    if (outTensor) ort->ReleaseValue(outTensor);
+                    return false;
+                }
+
+                float* rawOut = nullptr;
+                const bool dataOk = checkStatus(ort->GetTensorMutableData(outTensor, reinterpret_cast<void**>(&rawOut)));
+                if (dataOk && rawOut) {
+                    std::memcpy(outPlanar, rawOut, curStems * 2 * curSegLen * sizeof(float));
+                }
+
+                ort->ReleaseValue(waveTensor);
+                if (stftTensor) ort->ReleaseValue(stftTensor);
+                ort->ReleaseValue(outTensor);
+                return dataOk;
+            },
+            stemsAcc, cancel, error);
+
+        if (!ok) return false;
     }
 
-    freeOrtStr(inputName);
-    freeOrtStr(outputName);
-    cleanupOrt();
+    // 3. Atomic lossless 24-bit FLAC write into temp dir -> rename to cache hash dir
+    if (progress) progress(0.92, "[" + providerLabel + "] Encoding lossless FLAC stems...");
+    const std::string hash = trackCacheHash(trackPath);
+    const std::string outDir = cacheRoot + "/" + hash;
+    const std::string tmpDir = cacheRoot + "/.tmp_" + hash + "_" + std::to_string(g_tmpCounter.fetch_add(1));
 
-    // Normalize by overlap weight window
-    for (size_t i = 0; i < totalFrames; ++i) {
-        if (weightAcc[i] > 1e-6) {
-            const double inv = 1.0 / weightAcc[i];
-            for (size_t s = 0; s < 4; ++s) {
-                stemsAcc[s][i * 2 + 0] *= inv;
-                stemsAcc[s][i * 2 + 1] *= inv;
-            }
-        }
-    }
-
-    // 5. Write lossless 24-bit FLAC stems into cache directory (original track untouched!)
-    if (progress) progress(0.92, "Encoding lossless FLAC stems...");
-    const std::string outDir = cacheRoot + "/" + trackCacheHash(trackPath);
     std::error_code ec;
-    fs::create_directories(outDir, ec);
+    fs::remove_all(tmpDir, ec);
+    fs::create_directories(tmpDir, ec);
 
     // Map htdemucs output order [drums=0, bass=1, other=2, vocals=3]
     const std::array<std::pair<size_t, std::string>, 4> mapping = {{
-        {3, outDir + "/vocals.flac"},
-        {0, outDir + "/drums.flac"},
-        {1, outDir + "/bass.flac"},
-        {2, outDir + "/other.flac"}
+        {3, tmpDir + "/vocals.flac"},
+        {0, tmpDir + "/drums.flac"},
+        {1, tmpDir + "/bass.flac"},
+        {2, tmpDir + "/other.flac"}
     }};
     for (const auto& [idx, path] : mapping) {
         if (!writeFlacStereo24(path, stemsAcc[idx].data(), totalFrames, kModelRate, error)) {
+            fs::remove_all(tmpDir, ec);
             return false;
         }
+    }
+
+    fs::remove_all(outDir, ec);
+    ec.clear();
+    fs::rename(tmpDir, outDir, ec);
+    if (ec) {
+        fs::remove_all(tmpDir, ec);
+        if (error) *error = "Failed to finalize stem cache directory: " + ec.message();
+        return false;
     }
 
     enforceCacheLimit(cacheRoot, maxCacheBytes);
     outStems = {outDir + "/vocals.flac", outDir + "/drums.flac", outDir + "/bass.flac", outDir + "/other.flac"};
-    if (progress) progress(1.0, "Complete");
+    if (progress) progress(1.0, "[" + providerLabel + "] Complete");
     return true;
+}
+
+bool StemSeparator::separateTrack(const std::string& trackPath,
+                                  const std::string& moduleDir,
+                                  const std::string& cacheRoot,
+                                  int64_t maxCacheBytes,
+                                  StemSet& outStems,
+                                  const std::function<void(double, const std::string&)>& progress,
+                                  std::atomic<bool>& cancel,
+                                  std::string* error) {
+    return separateTrack(trackPath, moduleDir, cacheRoot, maxCacheBytes, SeparationOptions{},
+                         outStems, progress, cancel, error);
 }
 
 } // namespace harmonious

@@ -398,6 +398,8 @@ AppSettings SettingsStore::load(const QString& path) {
     s.themeMode = root["themeMode"].toInt(0);
     s.modulesRepo = root["modulesRepo"].toString(s.modulesRepo);
     s.stemCacheLimitGb = qBound(1, root["stemCacheLimitGb"].toInt(s.stemCacheLimitGb), 32);
+    s.useDiscreteGpu = root["useDiscreteGpu"].toBool(false);
+    s.remixShifts = qBound(0, root["remixShifts"].toInt(0), 2);
     return s;
 }
 
@@ -420,6 +422,8 @@ bool SettingsStore::save(const AppSettings& s, const QString& path) {
     root["themeMode"] = s.themeMode;
     root["modulesRepo"] = s.modulesRepo;
     root["stemCacheLimitGb"] = s.stemCacheLimitGb;
+    root["useDiscreteGpu"] = s.useDiscreteGpu;
+    root["remixShifts"] = qBound(0, s.remixShifts, 2);
 
     QFile f(path);
     if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) return false;

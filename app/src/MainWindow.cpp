@@ -22,6 +22,7 @@
 #include "harmonious/decode/WaveformGenerator.h"
 #include "harmonious/library/CueSheetParser.h"
 #include "harmonious/library/LyricsParser.h"
+#include "harmonious/remix/StemSeparator.h"
 
 #include <QApplication>
 #include <QCloseEvent>
@@ -235,6 +236,7 @@ MainWindow::MainWindow(QWidget* parent)
 
 MainWindow::~MainWindow() {
     if (soulseekWidget_) soulseekWidget_->shutdownBridge();
+    StemSeparator::releaseSessionCache();
     engine_.stop();
     saveSettings();
 }
@@ -285,22 +287,8 @@ void MainWindow::buildUi() {
     sidebar_ = sidebarFrame;
 
     auto* navLay = new QVBoxLayout(sidebarFrame);
-    navLay->setContentsMargins(14, 0, 14, 10);
+    navLay->setContentsMargins(14, 6, 14, 10);
     navLay->setSpacing(4);
-
-    // Minimal clean wordmark (zero orange dot/square!)
-    auto* brandRow = new QHBoxLayout();
-    brandRow->setContentsMargins(10, 0, 8, 0);
-    auto* brandWrap = new QWidget();
-    brandWrap->setFixedHeight(48);
-    brandWrap->setLayout(brandRow);
-    auto* brand = new QLabel("HARMONIOUS");
-    QFont bf = makeUiFont(13, QFont::Bold);
-    bf.setLetterSpacing(QFont::AbsoluteSpacing, 1.6);
-    brand->setFont(bf);
-    brandRow->addWidget(brand);
-    brandRow->addStretch();
-    navLay->addWidget(brandWrap);
 
     auto addSection = [&](const QString& txt) {
         auto* h = new QLabel(txt);
@@ -400,6 +388,8 @@ void MainWindow::buildUi() {
     dspWidget_->setDspConfig(settings_.dsp, 48000);
     remixWidget_ = new RemixStudioWidget(&db_, modules_);
     remixWidget_->setStemCacheLimitGb(settings_.stemCacheLimitGb);
+    remixWidget_->setUseDiscreteGpu(settings_.useDiscreteGpu);
+    remixWidget_->setRemixShifts(settings_.remixShifts);
     calibrationWidget_ = new SoundCalibrationWidget(&db_);
     calibrationWidget_->setBaselineConfig(settings_.dsp);
     settingsWidget_ = new OutputSettingsWidget(&db_, modules_);
@@ -409,6 +399,7 @@ void MainWindow::buildUi() {
     settingsWidget_->setThemeMode(settings_.themeMode);
     settingsWidget_->setModulesRepo(settings_.modulesRepo);
     settingsWidget_->setStemCacheLimitGb(settings_.stemCacheLimitGb);
+    settingsWidget_->setUseDiscreteGpu(settings_.useDiscreteGpu);
 
     onlineService_ = new OnlineMetadataService(this);
 
@@ -596,6 +587,20 @@ void MainWindow::buildUi() {
     connect(settingsWidget_, &OutputSettingsWidget::stemCacheLimitChanged, this, [this](int gb) {
         settings_.stemCacheLimitGb = gb;
         if (remixWidget_) remixWidget_->setStemCacheLimitGb(gb);
+    });
+    connect(settingsWidget_, &OutputSettingsWidget::discreteGpuChanged, this, [this](bool on) {
+        settings_.useDiscreteGpu = on;
+        if (remixWidget_) remixWidget_->setUseDiscreteGpu(on);
+    });
+    connect(remixWidget_, &RemixStudioWidget::discreteGpuChanged, this, [this](bool on) {
+        settings_.useDiscreteGpu = on;
+        if (settingsWidget_) settingsWidget_->setUseDiscreteGpu(on);
+    });
+    connect(remixWidget_, &RemixStudioWidget::remixShiftsChanged, this, [this](int shifts) {
+        settings_.remixShifts = shifts;
+    });
+    connect(modules_, &ModuleManager::modulesChanged, this, [this]() {
+        if (!modules_->isInstalled("remix")) StemSeparator::releaseSessionCache();
     });
 
     // === Wire SoundCalibrationWidget (SoundID-style EQ calibration) ===
@@ -1291,6 +1296,9 @@ void MainWindow::setActiveNav(int navIndex) {
     for (int i = 0; i < 9; ++i) {
         if (navBtns_[i]) navBtns_[i]->setChecked(i == activeNav_);
     }
+    if (navIndicator_ && sidebar_) {
+        navIndicator_->resize(3, std::max(sidebar_->height(), height()));
+    }
     if (navIndicator_ && navBtns_[activeNav_]) {
         const QPoint p = navBtns_[activeNav_]->mapTo(sidebar_, QPoint(0, navBtns_[activeNav_]->height() / 2));
         navIndicator_->moveToCenterY(static_cast<double>(p.y()));
@@ -1694,6 +1702,7 @@ void MainWindow::saveSettings() {
 
 void MainWindow::closeEvent(QCloseEvent* event) {
     if (soulseekWidget_) soulseekWidget_->shutdownBridge();
+    StemSeparator::releaseSessionCache();
     engine_.stop();
     saveSettings();
     QMainWindow::closeEvent(event);
@@ -1831,6 +1840,15 @@ bool MainWindow::runSmokeTest(const QString& screenshotDir) {
 
         setActiveNav(7); QApplication::processEvents();
         grab().save(screenshotDir + "/06_calibration_dark.png");
+
+        calibrationWidget_->showSmokeActiveTest();
+        QApplication::processEvents();
+        grab().save(screenshotDir + "/06b_calibration_active_dark.png");
+
+        calibrationWidget_->showSmokeResults();
+        QApplication::processEvents();
+        grab().save(screenshotDir + "/06c_calibration_results_dark.png");
+        calibrationWidget_->resetToSetup();
 
         setActiveNav(8);
         QThread::msleep(200);

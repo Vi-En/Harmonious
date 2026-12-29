@@ -19,6 +19,7 @@ HEADERS += \
     include/harmonious/dsp/Biquad64.h \
     include/harmonious/dsp/ParametricEq.h \
     include/harmonious/dsp/AutoEqParser.h \
+    include/harmonious/dsp/CalibrationMath.h \
     include/harmonious/dsp/Crossfeed64.h \
     include/harmonious/dsp/Ambiophonics64.h \
     include/harmonious/dsp/ChannelDelay64.h \
@@ -55,6 +56,7 @@ SOURCES += \
     src/dsp/Biquad64.cpp \
     src/dsp/ParametricEq.cpp \
     src/dsp/AutoEqParser.cpp \
+    src/dsp/CalibrationMath.cpp \
     src/dsp/Crossfeed64.cpp \
     src/dsp/Ambiophonics64.cpp \
     src/dsp/ChannelDelay64.cpp \

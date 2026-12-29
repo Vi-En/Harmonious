@@ -28,6 +28,7 @@ public:
     void setThemeMode(int mode);
     void setModulesRepo(const QString& repo);
     void setStemCacheLimitGb(int gb);
+    void setUseDiscreteGpu(bool on);
     void refreshDevices();
     void refreshFolders();
     void refreshModulesUi();
@@ -41,6 +42,7 @@ signals:
     void themeModeChanged(int mode);
     void modulesRepoChanged(const QString& repo);
     void stemCacheLimitChanged(int gb);
+    void discreteGpuChanged(bool on);
     void rescanLibraryRequested();
     void scanLoudnessRequested();
     void scanAlbumLoudnessRequested();
@@ -77,6 +79,8 @@ private:
     QWidget* repoEditWidget_ = nullptr;
     QLabel* stemCacheLabel_ = nullptr;
     QWidget* stemLimitSpinWidget_ = nullptr;
+    TactileToggleWidget* gpuToggle_ = nullptr;
+    QLabel* gpuStatusLabel_ = nullptr;
     bool refreshingDevices_ = false;
 };
 
