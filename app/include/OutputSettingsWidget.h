@@ -1,0 +1,83 @@
+#pragma once
+
+#include "harmonious/dsp/DspConfig.h"
+#include "harmonious/library/LibraryDatabase.h"
+#include "harmonious/output/AudioOutput.h"
+
+#include <QComboBox>
+#include <QLabel>
+#include <QListWidget>
+#include <QSlider>
+#include <QWidget>
+
+namespace harmonious::ui {
+
+class ModuleManager;
+class RotaryKnobWidget;
+class SegmentedSwitchWidget;
+class TactileToggleWidget;
+
+class OutputSettingsWidget : public QWidget {
+    Q_OBJECT
+public:
+    explicit OutputSettingsWidget(LibraryDatabase* db, ModuleManager* modules, QWidget* parent = nullptr);
+
+    void setOutputSelection(const QString& backend, const QString& deviceId, uint32_t bufferMs);
+    void setCrossfadeSec(double sec);
+    void setSkipSilence(const SkipSilenceConfig& cfg);
+    void setThemeMode(int mode);
+    void setModulesRepo(const QString& repo);
+    void setStemCacheLimitGb(int gb);
+    void refreshDevices();
+    void refreshFolders();
+    void refreshModulesUi();
+    void refreshStemCacheUi();
+    void setScanStatus(const QString& status);
+
+signals:
+    void outputConfigChanged(const QString& backend, const QString& deviceId, uint32_t bufferMs);
+    void crossfadeChanged(double sec);
+    void skipSilenceChanged(const harmonious::SkipSilenceConfig& cfg);
+    void themeModeChanged(int mode);
+    void modulesRepoChanged(const QString& repo);
+    void stemCacheLimitChanged(int gb);
+    void rescanLibraryRequested();
+    void scanLoudnessRequested();
+    void scanAlbumLoudnessRequested();
+    void addFolderRequested(const QString& folder);
+
+private:
+    void populateDevicesForBackend(const QString& backend);
+
+    LibraryDatabase* db_ = nullptr;
+    ModuleManager* modules_ = nullptr;
+    std::vector<AudioDeviceInfo> allDevices_;
+    QString desiredDevice_ = "default";
+    bool updating_ = false;
+
+    QComboBox* backendCombo_ = nullptr;
+    QListWidget* deviceList_ = nullptr;
+    QSlider* bufferSlider_ = nullptr;
+    QLabel* bufferLabel_ = nullptr;
+    QSlider* xfadeSlider_ = nullptr;
+    QLabel* xfadeLabel_ = nullptr;
+    TactileToggleWidget* skipSilTog_ = nullptr;
+    RotaryKnobWidget* skipThreshKnob_ = nullptr;
+    RotaryKnobWidget* skipDurKnob_ = nullptr;
+    SegmentedSwitchWidget* themeSeg_ = nullptr;
+    QLabel* dacCardTitle_ = nullptr;
+    QLabel* dacCardDetail_ = nullptr;
+    QWidget* dacCard_ = nullptr;
+    QString detectedExclusiveDacId_;
+    QLabel* devCapsLabel_ = nullptr;
+    QListWidget* folderList_ = nullptr;
+    QLabel* scanStatusLabel_ = nullptr;
+    QWidget* modulesContainer_ = nullptr;
+    QLabel* modulesStatusLabel_ = nullptr;
+    QWidget* repoEditWidget_ = nullptr;
+    QLabel* stemCacheLabel_ = nullptr;
+    QWidget* stemLimitSpinWidget_ = nullptr;
+    bool refreshingDevices_ = false;
+};
+
+} // namespace harmonious::ui

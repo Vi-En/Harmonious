@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Harmonious
+GenericName=Offline Audiophile Music Player
+Comment=100% offline 64-bit reference music suite with bit-perfect ALSA/PipeWire output, 60-band EQ, FIR convolution, CUE sheets, and lyrics
+Exec=harmonious %U
+Icon=harmonious
+Terminal=false
+Categories=AudioVideo;Audio;Player;
+MimeType=audio/flac;audio/x-wav;audio/wav;audio/mpeg;audio/ogg;audio/opus;audio/x-wavpack;audio/x-ape;audio/mp4;audio/aac;application/x-cue;
+StartupWMClass=harmonious

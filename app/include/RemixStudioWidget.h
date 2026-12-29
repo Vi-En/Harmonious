@@ -1,0 +1,99 @@
+#pragma once
+
+#include "harmonious/library/LibraryDatabase.h"
+#include "harmonious/remix/RemixEngine.h"
+
+#include <QComboBox>
+#include <QLabel>
+#include <QProgressBar>
+#include <QPushButton>
+#include <QSlider>
+#include <QWidget>
+
+#include <array>
+#include <atomic>
+#include <memory>
+#include <vector>
+
+namespace harmonious::ui {
+
+class IconButton;
+class ModuleManager;
+class NumericScrubberWidget;
+class RotaryKnobWidget;
+class TactileToggleWidget;
+
+// Non-destructive 4-stem Remix Studio (Vocals / Drums / Bass / Other) with BPM/Key Auto-Sync,
+// saved presets, lossless FLAC stem caching, and FLAC/WAV export.
+class RemixStudioWidget : public QWidget {
+    Q_OBJECT
+public:
+    explicit RemixStudioWidget(LibraryDatabase* db, ModuleManager* modules, QWidget* parent = nullptr);
+    ~RemixStudioWidget() override;
+
+    void setStemCacheLimitGb(int gb);
+    void refreshLibraryTracks();
+    void refreshPresets();
+    void refreshModuleStatus();
+
+    static QString remixConfigToJson(const RemixConfig& cfg);
+    static bool remixConfigFromJson(const QString& json, RemixConfig& out);
+
+signals:
+    void playRemixRequested(std::shared_ptr<harmonious::RemixEngine> engine);
+    void stopRemixRequested();
+    void openModulesSettingsRequested();
+    void statusNotice(const QString& text);
+
+private:
+    struct LaneUi {
+        QComboBox* trackCombo = nullptr;
+        QPushButton* sepBtn = nullptr;
+        QLabel* metaLabel = nullptr;
+        QProgressBar* progBar = nullptr;
+        QPushButton* muteBtn = nullptr;
+        QPushButton* soloBtn = nullptr;
+        QSlider* gainSlider = nullptr;
+        QLabel* gainLabel = nullptr;
+        RotaryKnobWidget* panKnob = nullptr;
+        NumericScrubberWidget* offsetScrub = nullptr;
+        NumericScrubberWidget* pitchScrub = nullptr;
+    };
+
+    void buildUi();
+    void syncUiFromConfig();
+    void pushLiveParams();
+    void loadTrackIntoLane(int lane, const QString& segmentKey);
+    void separateLane(int lane);
+    void analyzeAllLanes();
+    void togglePlayback();
+    void savePresetDialog();
+    void deleteCurrentPreset();
+    void applySelectedPreset(int idx);
+    void exportRemix(bool asFlac);
+    void refreshStemCacheStatus();
+
+    LibraryDatabase* db_ = nullptr;
+    ModuleManager* modules_ = nullptr;
+    std::shared_ptr<RemixEngine> engine_;
+    RemixConfig config_;
+    std::vector<TrackRecord> tracks_;
+    std::vector<RemixPresetRecord> presets_;
+    int cacheLimitGb_ = 4;
+    bool updating_ = false;
+    bool playing_ = false;
+    std::atomic<bool> cancelWork_{false};
+    std::shared_ptr<std::atomic<bool>> alive_ = std::make_shared<std::atomic<bool>>(true);
+
+    QWidget* moduleBanner_ = nullptr;
+    QLabel* moduleBannerLabel_ = nullptr;
+    QComboBox* presetCombo_ = nullptr;
+    IconButton* playBtn_ = nullptr;
+    NumericScrubberWidget* masterBpmScrub_ = nullptr;
+    QComboBox* masterKeyCombo_ = nullptr;
+    TactileToggleWidget* autoSyncTog_ = nullptr;
+    QLabel* statusLabel_ = nullptr;
+    std::array<LaneUi, kRemixLanes> laneUi_{};
+};
+
+} // namespace harmonious::ui

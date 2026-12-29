@@ -1,0 +1,19 @@
+# Build outputs
+*.o
+moc_*.cpp
+moc_predefs.h
+Makefile
+Makefile.qmake
+.qmake.stash
+engine/libharmonious_engine.a
+app/harmonious
+tests/harmonious_tests
+dist/
+
+# Vendored / optional module artifacts (distributed via GitHub Releases)
+packaging/vendor/
+packaging/tools/
+packaging/__pycache__/
+*.pyc
+*.AppImage
+*.tar.gz

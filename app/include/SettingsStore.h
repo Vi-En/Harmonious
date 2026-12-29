@@ -1,0 +1,44 @@
+#pragma once
+
+#include "harmonious/dsp/DspConfig.h"
+
+#include <QByteArray>
+#include <QString>
+#include <QStringList>
+
+namespace harmonious::ui {
+
+struct AppSettings {
+    DspConfig dsp;
+    QString outputBackend = "PipeWire";
+    QString outputDevice = "default";
+    uint32_t bufferMs = 100;
+    bool shuffle = false;
+    int repeatMode = 0; // 0=Off, 1=All, 2=One
+    QByteArray windowGeometry;
+    int lastViewIndex = 0;
+    // Session resume for local collection
+    QStringList lastQueueKeys;
+    int lastQueueIndex = -1;
+    double lastPositionSec = 0.0;
+    int themeMode = 0; // 0=ObsidianStudio (Dark), 1=BraunCeramic (Light)
+    QString modulesRepo = QStringLiteral("Vi-En/Harmonious");
+    int stemCacheLimitGb = 4;
+};
+
+class SettingsStore {
+public:
+    static QString defaultConfigPath();
+    static QString defaultDataDir();
+    static QString defaultDatabasePath();
+    static QString modulesRootDir();
+    static QString stemCacheDir();
+    static void migrateLegacyDataIfNeeded();
+    static AppSettings load(const QString& path = defaultConfigPath());
+    static bool save(const AppSettings& settings, const QString& path = defaultConfigPath());
+
+    static QString dspToJsonString(const DspConfig& dsp);
+    static bool dspFromJsonString(const QString& json, DspConfig& out);
+};
+
+} // namespace harmonious::ui
