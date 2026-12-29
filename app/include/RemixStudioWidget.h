@@ -4,8 +4,11 @@
 #include "harmonious/remix/RemixEngine.h"
 
 #include <QComboBox>
+#include <QHash>
 #include <QLabel>
+#include <QLineEdit>
 #include <QListWidget>
+#include <QPixmap>
 #include <QProgressBar>
 #include <QPushButton>
 #include <QSlider>
@@ -80,6 +83,10 @@ private:
     QWidget* buildQuickMashupPage();
     void syncUiFromConfig();
     void syncQuickMashupUi();
+    void populateQuickMashupList(int deck);
+    void requestDeckArtworkAsync(const QString& path);
+    void updateDeckHeroArt(int deck, const QString& path);
+    void updateGpuHint();
     void pushLiveParams();
     void applyMashupGains();
     void refreshMashupMatches();
@@ -119,14 +126,24 @@ private:
     SegmentedSwitchWidget* modeSwitch_ = nullptr;
     QStackedWidget* modeStack_ = nullptr;
     // Quick Mashup (Page 0) controls
-    QComboBox* qmVocCombo_ = nullptr;
-    QComboBox* qmInstCombo_ = nullptr;
+    QLabel* qmVocArt_ = nullptr;
+    QLabel* qmInstArt_ = nullptr;
+    QLabel* qmVocTitle_ = nullptr;
+    QLabel* qmInstTitle_ = nullptr;
     QLabel* qmVocStatus_ = nullptr;
     QLabel* qmInstStatus_ = nullptr;
     QLabel* qmVocMeta_ = nullptr;
     QLabel* qmInstMeta_ = nullptr;
+    QLineEdit* qmVocSearch_ = nullptr;
+    QLineEdit* qmInstSearch_ = nullptr;
+    QListWidget* qmVocList_ = nullptr;
+    QListWidget* qmInstList_ = nullptr;
     QSlider* qmVocGain_ = nullptr;
     QSlider* qmInstGain_ = nullptr;
+    NumericScrubberWidget* qmVocSpeed_ = nullptr;
+    NumericScrubberWidget* qmInstSpeed_ = nullptr;
+    NumericScrubberWidget* qmVocPitch_ = nullptr;
+    NumericScrubberWidget* qmInstPitch_ = nullptr;
     QSlider* qmBlendSlider_ = nullptr;
     QProgressBar* qmVocMeter_ = nullptr;
     QProgressBar* qmInstMeter_ = nullptr;
@@ -135,14 +152,19 @@ private:
     QPushButton* qmBassBtn_ = nullptr;
     QPushButton* qmOtherBtn_ = nullptr;
     QPushButton* qmMixBtn_ = nullptr;
+    QPushButton* qmCancelBtn_ = nullptr;
     QPushButton* qmScanLibBtn_ = nullptr;
+    TactileToggleWidget* qmSyncToggle_ = nullptr;
     NumericScrubberWidget* qmBpmScrub_ = nullptr;
     QComboBox* qmKeyMatchCombo_ = nullptr;
+    QLabel* qmGpuHint_ = nullptr;
     QListWidget* qmMatchesList_ = nullptr;
+    QHash<QString, QPixmap> artCache_;
+    std::atomic<uint64_t> artGen_{0};
     double qmVocGainDb_ = 0.0;
     double qmInstGainDb_ = 0.0;
     double qmBlend_ = 0.0; // -1.0 vocals .. 0 balanced .. +1.0 inst
-    int qmKeyMatchMode_ = 0; // 0=Match Inst, 1=Match Vocals, 2=Original
+    int qmKeyMatchMode_ = 2; // 0=Match Inst, 1=Match Vocals, 2=Original (default: preserve individual keys!)
     bool qmScanningLib_ = false;
     QString qmVocKey_;
     QString qmInstKey_;

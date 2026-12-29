@@ -601,6 +601,31 @@ void MainWindow::buildUi() {
     connect(nowPlayingWidget_, &NowPlayingWidget::fetchMetadataRequested, this, [this]() {
         if (!currentTrack_.path.empty()) onlineService_->fetchMetadataCandidates(currentTrack_);
     });
+    connect(nowPlayingWidget_, &NowPlayingWidget::signalPathRequested, this, [this]() {
+        if (signalPathDlg_) {
+            signalPathDlg_->updateSnapshot(engine_.signalPathSnapshot());
+            signalPathDlg_->raise();
+            signalPathDlg_->activateWindow();
+            return;
+        }
+        auto* dlg = new SignalPathDialog(
+            engine_.signalPathSnapshot(),
+            [this]() { return engine_.signalPathSnapshot(); },
+            this);
+        dlg->setAttribute(Qt::WA_DeleteOnClose, true);
+        signalPathDlg_ = dlg;
+        dlg->show();
+    });
+    connect(nowPlayingWidget_, &NowPlayingWidget::openInMashupRequested, this,
+            [this](const TrackRecord& tr, bool asVocals) {
+                setActiveNav(6);
+                remixWidget_->setModeIndex(0);
+                remixWidget_->loadQuickMashupTrack(QString::fromStdString(tr.effectiveKey()), asVocals);
+            });
+    connect(nowPlayingWidget_, &NowPlayingWidget::expandLyricsRequested, this, &MainWindow::toggleFocusLyrics);
+    connect(nowPlayingWidget_, &NowPlayingWidget::jumpToQueueIndexRequested, this, [this](int idx) {
+        playQueueIndex(idx);
+    });
 
     // === Wire LibraryWidget ===
     connect(libraryWidget_, &LibraryWidget::playTracksRequested, this,
@@ -612,12 +637,14 @@ void MainWindow::buildUi() {
         if (queue_.empty() || currentQueueIndex_ < 0) queue_.push_back(tr);
         else queue_.insert(queue_.begin() + currentQueueIndex_ + 1, tr);
         queuePanel_->setQueue(queue_, currentQueueIndex_);
+        nowPlayingWidget_->setUpNext(queue_, currentQueueIndex_);
         showNotice("Queued next: " + QString::fromStdString(tr.displayTitle()));
     });
     connect(libraryWidget_, &LibraryWidget::enqueueTracksRequested, this,
             [this](const std::vector<TrackRecord>& tracks) {
                 queue_.insert(queue_.end(), tracks.begin(), tracks.end());
                 queuePanel_->setQueue(queue_, currentQueueIndex_);
+                nowPlayingWidget_->setUpNext(queue_, currentQueueIndex_);
             });
     connect(libraryWidget_, &LibraryWidget::openInMashupRequested, this,
             [this](const TrackRecord& tr, bool asVocals) {
@@ -784,6 +811,7 @@ void MainWindow::buildUi() {
         }
         if (added > 0) {
             queuePanel_->setQueue(queue_, currentQueueIndex_);
+            nowPlayingWidget_->setUpNext(queue_, currentQueueIndex_);
             showNotice(QString("Added %1 track(s) to queue").arg(added));
         }
     });
@@ -856,6 +884,7 @@ void MainWindow::buildUi() {
             if (currentQueueIndex_ == idx) currentQueueIndex_ = idx - 1;
             else if (currentQueueIndex_ == idx - 1) currentQueueIndex_ = idx;
             queuePanel_->setQueue(queue_, currentQueueIndex_);
+            nowPlayingWidget_->setUpNext(queue_, currentQueueIndex_);
         }
     });
     connect(queuePanel_, &QueuePanelWidget::moveItemDown, this, [this](int idx) {
@@ -864,6 +893,7 @@ void MainWindow::buildUi() {
             if (currentQueueIndex_ == idx) currentQueueIndex_ = idx + 1;
             else if (currentQueueIndex_ == idx + 1) currentQueueIndex_ = idx;
             queuePanel_->setQueue(queue_, currentQueueIndex_);
+            nowPlayingWidget_->setUpNext(queue_, currentQueueIndex_);
         }
     });
     connect(queuePanel_, &QueuePanelWidget::removeItem, this, [this](int idx) {
@@ -872,12 +902,14 @@ void MainWindow::buildUi() {
             if (currentQueueIndex_ == idx) currentQueueIndex_ = -1;
             else if (currentQueueIndex_ > idx) --currentQueueIndex_;
             queuePanel_->setQueue(queue_, currentQueueIndex_);
+            nowPlayingWidget_->setUpNext(queue_, currentQueueIndex_);
         }
     });
     connect(queuePanel_, &QueuePanelWidget::clearQueueRequested, this, [this]() {
         queue_.clear();
         currentQueueIndex_ = -1;
         queuePanel_->setQueue(queue_, -1);
+        nowPlayingWidget_->setUpNext(queue_, -1);
     });
     connect(queuePanel_, &QueuePanelWidget::saveAsPlaylistRequested, this, [this]() {
         if (queue_.empty()) return;
@@ -1217,6 +1249,7 @@ void MainWindow::deleteTracksFromLibraryAndDisk(const std::vector<TrackRecord>& 
         }
     }
     queuePanel_->setQueue(queue_, currentQueueIndex_);
+    nowPlayingWidget_->setUpNext(queue_, currentQueueIndex_);
     libraryWidget_->refreshAll();
     calibrationWidget_->refreshLibraryTracks();
 }
@@ -1644,6 +1677,10 @@ void MainWindow::setupShortcuts() {
     connect(new QShortcut(QKeySequence(Qt::Key_Escape), this), &QShortcut::activated, this, [this]() {
         if (focusLyricsOverlay_ && focusLyricsOverlay_->isVisible()) toggleFocusLyrics();
     });
+    for (int i = 0; i < 9; ++i) {
+        connect(new QShortcut(QKeySequence(QString("Ctrl+%1").arg(i + 1)), this), &QShortcut::activated,
+                this, [this, i]() { setActiveNav(i); });
+    }
 }
 
 void MainWindow::connectEngineCallbacks() {
@@ -1693,6 +1730,7 @@ void MainWindow::connectEngineCallbacks() {
                 lastDisplayedKey_ = currentTrack_.effectiveKey();
                 updateNowPlayingUi(currentTrack_);
                 queuePanel_->setQueue(queue_, currentQueueIndex_);
+                nowPlayingWidget_->setUpNext(queue_, currentQueueIndex_);
                 autoMixPreparedForCurrent_ = false;
                 prepareNextAutoMix();
             }
@@ -1795,6 +1833,7 @@ void MainWindow::playQueueIndex(int index, double initialSeekSec) {
     lastDisplayedKey_ = tr.effectiveKey();
     updateNowPlayingUi(tr);
     queuePanel_->setQueue(queue_, currentQueueIndex_);
+    nowPlayingWidget_->setUpNext(queue_, currentQueueIndex_);
     if (activeRemixPlaying_) {
         activeRemixPlaying_ = false;
         if (remixWidget_) remixWidget_->setPlayingState(false);
@@ -2030,6 +2069,13 @@ void MainWindow::loadWaveformAsync(const TrackRecord& rec) {
 void MainWindow::updateNowPlayingUi(const TrackRecord& rec) {
     // Immediate zero-stutter metadata update on UI thread
     nowPlayingWidget_->setTrack(rec, QPixmap());
+    {
+        TrackAnalysisRecord an{};
+        if (!rec.path.empty() && db_.loadTrackAnalysis(rec.effectiveKey(), an)) {
+            nowPlayingWidget_->setTrackAnalysis(an.bpm, an.musicalKey);
+        }
+    }
+    nowPlayingWidget_->setUpNext(queue_, currentQueueIndex_);
     queuePanel_->setNowPlaying(rec, QPixmap());
     transportBar_->setTrackInfo(rec, QPixmap());
     if (miniTitleLabel_) miniTitleLabel_->setText(QString::fromStdString(rec.displayTitle()));
@@ -2464,6 +2510,13 @@ bool MainWindow::runSmokeTest(const QString& screenshotDir) {
     };
     nowPlayingWidget_->setLyrics(demoLyrics, QString::fromStdString(demo.title));
     nowPlayingWidget_->updateLyricPosition(92.0);
+    nowPlayingWidget_->setTrackAnalysis(122.0, 21);
+    {
+        TrackRecord up1 = demo; up1.title = "Amber Resonance"; up1.artist = "Studio Quartet"; up1.durationSec = 214.0;
+        TrackRecord up2 = demo; up2.title = "Analog Drift"; up2.artist = "K. Lindqvist"; up2.durationSec = 263.0;
+        TrackRecord up3 = demo; up3.title = "Tape Saturation"; up3.artist = "Harmonious Ensemble"; up3.durationSec = 198.0;
+        nowPlayingWidget_->setUpNext({demo, up1, up2, up3}, 0);
+    }
 
     MeterSnapshot ms;
     ms.peakDb[0] = -4.2f; ms.peakDb[1] = -3.8f;
@@ -2485,10 +2538,15 @@ bool MainWindow::runSmokeTest(const QString& screenshotDir) {
     if (saveShots) {
         applyTheme(0);
         setActiveNav(0); QApplication::processEvents();
+        nowPlayingWidget_->setRightPanelMode(0);
         queuePanel_->setAutoMixState(true, 0, 10.0);
         queuePanel_->setAutoMixStatus("Ready: Stems · 122→124 BPM · 8A→8A", false);
         QApplication::processEvents();
         grab().save(screenshotDir + "/01_player_dark.png");
+        nowPlayingWidget_->setRightPanelMode(1);
+        QApplication::processEvents();
+        grab().save(screenshotDir + "/01b_player_details_dark.png");
+        nowPlayingWidget_->setRightPanelMode(0);
         queuePanel_->setAutoMixState(settings_.autoMixEnabled, settings_.autoMixStyle, settings_.autoMixDurationSec);
 
         setActiveNav(1); QApplication::processEvents();

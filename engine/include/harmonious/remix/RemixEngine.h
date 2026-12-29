@@ -35,7 +35,7 @@ struct StemLaneConfig {
 struct RemixConfig {
     double masterBpm = 120.0;
     int masterKey = -1; // -1 = no key lock
-    bool autoSync = true;
+    bool autoSync = false; // Default OFF: keep each track at its own natural speed/pitch unless user opts in
     std::array<StemLaneConfig, kRemixLanes> lanes{};
 };
 

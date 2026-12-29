@@ -237,6 +237,74 @@ struct CachedOrtRuntime {
 
 CachedOrtRuntime g_cachedOrt;
 std::string g_activeProvider = "CPU";
+std::string g_lastGpuFallback;
+
+void preloadCudaRuntimeLibs(const std::string& moduleDir) {
+    // Keep handles open intentionally for process lifetime (or until dlopen refcount drops).
+    static std::vector<void*> s_handles;
+    static std::mutex s_lk;
+    std::lock_guard<std::mutex> lk(s_lk);
+
+    const std::vector<std::string> dirs = {
+        moduleDir + "/lib",
+        moduleDir,
+        "/opt/cuda/lib64",
+        "/usr/local/cuda/lib64",
+        "/usr/lib/x86_64-linux-gnu",
+        "/usr/lib64",
+        "/usr/lib"
+    };
+    std::error_code ec;
+    // Load providers_shared and cudart first, then any libnvrtc-builtins.so.12.* minor version
+    auto tryLoadFromDirs = [&](const char* libName) {
+        for (const auto& dir : dirs) {
+            const fs::path p = fs::path(dir) / libName;
+            if (!fs::exists(p, ec)) { ec.clear(); continue; }
+            if (void* h = dlopen(p.c_str(), RTLD_NOW | RTLD_GLOBAL)) {
+                s_handles.push_back(h);
+                break;
+            }
+        }
+    };
+    tryLoadFromDirs("libcudart.so.13");
+    tryLoadFromDirs("libcudart.so.12");
+    for (const std::string& scanDir : {moduleDir + "/lib", moduleDir}) {
+        if (!fs::is_directory(scanDir, ec)) { ec.clear(); continue; }
+        for (const auto& entry : fs::directory_iterator(scanDir, ec)) {
+            if (ec) { ec.clear(); break; }
+            const std::string fn = entry.path().filename().string();
+            if ((fn.rfind("libnvrtc-builtins.so.13", 0) == 0 || fn.rfind("libnvrtc-builtins.so.12", 0) == 0)
+                && entry.is_regular_file(ec)) {
+                if (void* h = dlopen(entry.path().c_str(), RTLD_NOW | RTLD_GLOBAL)) {
+                    s_handles.push_back(h);
+                }
+            }
+        }
+    }
+    const char* libs[] = {
+        "libnvrtc.so.13",
+        "libnvrtc.so.12",
+        "libcublasLt.so.13",
+        "libcublas.so.13",
+        "libcublasLt.so.12",
+        "libcublas.so.12",
+        "libcufft.so.12",
+        "libcufft.so.11",
+        "libcurand.so.10",
+        "libcusparse.so.12",
+        "libcudnn.so.9",
+        "libcudnn_graph.so.9",
+        "libcudnn_ops.so.9",
+        "libcudnn_cnn.so.9",
+        "libcudnn_adv.so.9",
+        "libcudnn_engines_precompiled.so.9",
+        "libcudnn_engines_runtime_compiled.so.9",
+        "libcudnn_heuristic.so.9"
+    };
+    for (const char* libName : libs) {
+        tryLoadFromDirs(libName);
+    }
+}
 
 bool hasProvider(const char* target, char** list, int count) {
     if (!target || !list) return false;
@@ -258,7 +326,7 @@ bool ensureWarmOrtSession(const std::string& moduleDir,
 
     g_cachedOrt.release();
 
-    void* handle = dlopen(ortPath.c_str(), RTLD_LAZY | RTLD_LOCAL);
+    void* handle = dlopen(ortPath.c_str(), RTLD_NOW | RTLD_GLOBAL);
     if (!handle) {
         if (error) *error = std::string("dlopen libonnxruntime.so failed: ") + (dlerror() ? dlerror() : "unknown");
         return false;
@@ -305,7 +373,13 @@ bool ensureWarmOrtSession(const std::string& moduleDir,
 
     // Attempt discrete GPU Execution Provider attachment (CUDA -> ROCm -> CPU fallback)
     std::string chosenProvider = "CPU";
+    g_lastGpuFallback.clear();
     if (useDiscreteGpu) {
+        const bool hasCudaFile = StemSeparator::moduleHasCudaEp(moduleDir);
+        if (hasCudaFile) {
+            preloadCudaRuntimeLibs(moduleDir);
+        }
+
         char** provList = nullptr;
         int provCount = 0;
         if (OrtStatus* st = ort->GetAvailableProviders(&provList, &provCount)) {
@@ -315,14 +389,19 @@ bool ensureWarmOrtSession(const std::string& moduleDir,
         }
         const GpuInfo gpu = StemSeparator::detectDiscreteGpu();
         bool gpuAttached = false;
+        std::string lastErr;
 
-        if (ort->SessionOptionsAppendExecutionProvider_CUDA
-            && (hasProvider("CUDAExecutionProvider", provList, provCount) || gpu.hasCudaDevice)) {
+        if (!hasCudaFile) {
+            g_lastGpuFallback = "Installed Remix module is CPU-only. Build a CUDA module with: ./packaging/build-module-remix.sh --fetch --cuda --bundle-cuda-runtime";
+        } else if (ort->SessionOptionsAppendExecutionProvider_CUDA
+                   && (hasProvider("CUDAExecutionProvider", provList, provCount) || gpu.hasCudaDevice || hasCudaFile)) {
             OrtCUDAProviderOptions cudaOpts{};
             cudaOpts.device_id = 0;
             cudaOpts.cudnn_conv_algo_search = OrtCudnnConvAlgoSearchHeuristic;
             if (OrtStatus* st = ort->SessionOptionsAppendExecutionProvider_CUDA(g_cachedOrt.opts, &cudaOpts)) {
+                lastErr = ort->GetErrorMessage(st) ? ort->GetErrorMessage(st) : "unknown CUDA EP error";
                 ort->ReleaseStatus(st);
+                g_lastGpuFallback = "CUDA EP failed to initialize (" + lastErr + "). Install CUDA 12 / cuDNN 9 or rebuild with --bundle-cuda-runtime.";
             } else {
                 chosenProvider = "CUDA";
                 gpuAttached = true;
@@ -337,13 +416,14 @@ bool ensureWarmOrtSession(const std::string& moduleDir,
             } else {
                 chosenProvider = "ROCm";
                 gpuAttached = true;
+                g_lastGpuFallback.clear();
             }
         }
         if (provList) {
             if (OrtStatus* st = ort->ReleaseAvailableProviders(provList, provCount)) ort->ReleaseStatus(st);
         }
         if (!gpuAttached) {
-            chosenProvider = "CPU (no GPU EP in module)";
+            chosenProvider = hasCudaFile ? "CPU (CUDA runtime missing)" : "CPU (CPU-only module)";
         }
     }
 
@@ -621,10 +701,23 @@ std::string StemSeparator::activeExecutionProvider() {
     return g_activeProvider;
 }
 
+std::string StemSeparator::lastGpuFallbackReason() {
+    std::lock_guard<std::mutex> lk(g_ortMutex);
+    return g_lastGpuFallback;
+}
+
+bool StemSeparator::moduleHasCudaEp(const std::string& moduleDir) {
+    if (moduleDir.empty()) return false;
+    std::error_code ec;
+    return fs::exists(fs::path(moduleDir) / "lib" / "libonnxruntime_providers_cuda.so", ec)
+        || fs::exists(fs::path(moduleDir) / "libonnxruntime_providers_cuda.so", ec);
+}
+
 void StemSeparator::releaseSessionCache() {
     std::lock_guard<std::mutex> lk(g_ortMutex);
     g_cachedOrt.release();
     g_activeProvider = "CPU";
+    g_lastGpuFallback.clear();
 }
 
 bool StemSeparator::writeFlacStereo24(const std::string& outPath,

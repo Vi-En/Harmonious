@@ -54,8 +54,10 @@ public:
     static int64_t enforceCacheLimit(const std::string& cacheRoot, int64_t maxBytes);
 
     static bool moduleAvailable(const std::string& moduleDir);
+    static bool moduleHasCudaEp(const std::string& moduleDir);
     static GpuInfo detectDiscreteGpu();
     static std::string activeExecutionProvider();
+    static std::string lastGpuFallbackReason();
     static void releaseSessionCache();
 
     // Lossless 24-bit stereo FLAC encoder helper (reused by RemixEngine export & unit tests).

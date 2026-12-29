@@ -1,5 +1,6 @@
 #include "RemixStudioWidget.h"
 #include "IconButton.h"
+#include "IconEngine.h"
 #include "ModuleManager.h"
 #include "Motion.h"
 #include "NumericScrubberWidget.h"
@@ -19,12 +20,15 @@
 #include <QFileDialog>
 #include <QFrame>
 #include <QHBoxLayout>
+#include <QImage>
 #include <QInputDialog>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QMessageBox>
 #include <QMimeData>
+#include <QPainter>
+#include <QPainterPath>
 #include <QPointer>
 #include <QScrollArea>
 #include <QVBoxLayout>
@@ -67,8 +71,46 @@ RemixStudioWidget::RemixStudioWidget(LibraryDatabase* db, ModuleManager* modules
 
 RemixStudioWidget::~RemixStudioWidget() {
     alive_->store(false);
+    ++artGen_;
     cancelWork_->store(true);
 }
+
+namespace {
+QPixmap makeRoundedCover(const QPixmap& src, int logicalPx, double dpr, const ThemePalette& pal) {
+    const int phys = std::max(1, static_cast<int>(std::ceil(logicalPx * dpr)));
+    QPixmap out(phys, phys);
+    out.fill(Qt::transparent);
+    out.setDevicePixelRatio(dpr);
+    QPainter p(&out);
+    p.setRenderHint(QPainter::Antialiasing, true);
+    p.setRenderHint(QPainter::SmoothPixmapTransform, true);
+    const QRectF r(0.0, 0.0, logicalPx, logicalPx);
+    QPainterPath clip;
+    clip.addRoundedRect(r, 6.0, 6.0);
+    p.setClipPath(clip);
+    if (!src.isNull()) {
+        const QPixmap sc = src.scaled(phys, phys, Qt::KeepAspectRatioByExpanding, Qt::SmoothTransformation);
+        const int sx = std::max(0, (sc.width() - phys) / 2);
+        const int sy = std::max(0, (sc.height() - phys) / 2);
+        p.drawPixmap(r, sc, QRectF(sx, sy, phys, phys));
+    } else {
+        p.fillRect(r, pal.bgSurface);
+        const QPointF c = r.center();
+        const double rad = logicalPx * 0.28;
+        p.setPen(QPen(pal.hairlineStrong, 1.1));
+        p.setBrush(Qt::NoBrush);
+        p.drawEllipse(c, rad, rad);
+        p.setPen(Qt::NoPen);
+        p.setBrush(pal.textMuted);
+        p.drawEllipse(c, rad * 0.26, rad * 0.26);
+    }
+    p.setClipping(false);
+    p.setPen(QPen(pal.hairlineStrong, 1.0));
+    p.setBrush(Qt::NoBrush);
+    p.drawRoundedRect(r.adjusted(0.5, 0.5, -0.5, -0.5), 6.0, 6.0);
+    return out;
+}
+} // namespace
 
 QString RemixStudioWidget::remixConfigToJson(const RemixConfig& cfg) {
     QJsonObject o;
@@ -293,10 +335,11 @@ void RemixStudioWidget::buildUi() {
     mLay->addLayout(keyCol);
 
     autoSyncTog_ = new TactileToggleWidget("Auto-Sync");
-    autoSyncTog_->setChecked(true);
+    autoSyncTog_->setChecked(false);
     connect(autoSyncTog_, &TactileToggleWidget::toggled, this, [this](bool on) {
         if (updating_) return;
         config_.autoSync = on;
+        if (qmSyncToggle_) qmSyncToggle_->setChecked(on);
         pushLiveParams();
     });
     mLay->addWidget(autoSyncTog_);
@@ -538,194 +581,239 @@ QWidget* RemixStudioWidget::buildQuickMashupPage() {
 
     auto* page = new QWidget();
     auto* lay = new QVBoxLayout(page);
-    lay->setContentsMargins(24, 14, 24, 18);
-    lay->setSpacing(14);
+    lay->setContentsMargins(24, 10, 24, 10);
+    lay->setSpacing(9);
 
-    // Side-by-side Deck A (Vocals) & Deck B (Instrumental)
+    // Side-by-side Deck A (Vocals) & Deck B (Instrumental) with dedicated search bars + album art
     auto* decksRow = new QHBoxLayout();
     decksRow->setSpacing(14);
 
-    auto makeDeckCombo = [this]() {
-        auto* cb = new QComboBox();
-        cb->setEditable(true);
-        cb->setInsertPolicy(QComboBox::NoInsert);
-        cb->setMinimumWidth(180);
-        if (auto* comp = new QCompleter(cb->model(), cb)) {
-            comp->setFilterMode(Qt::MatchContains);
-            comp->setCaseSensitivity(Qt::CaseInsensitive);
-            comp->setCompletionMode(QCompleter::PopupCompletion);
-            cb->setCompleter(comp);
-        }
-        return cb;
+    auto makeSearchBar = [](const QString& placeholder, const QString& accName) {
+        auto* le = new QLineEdit();
+        le->setPlaceholderText(placeholder);
+        le->setAccessibleName(accName);
+        le->setClearButtonEnabled(true);
+        le->setFixedHeight(30);
+        le->addAction(makeVectorIcon(IconId::Search, themePalette().textMuted, 13), QLineEdit::LeadingPosition);
+        return le;
     };
 
-    // Deck A: VOCALS
-    {
+    auto buildDeckCard = [&](int deckIdx) {
+        const bool isVoc = (deckIdx == 0);
         auto* card = new QFrame();
         card->setObjectName("rackModule");
         card->setAcceptDrops(true);
-        card->setProperty("remixMashupDeck", 0);
+        card->setProperty("remixMashupDeck", deckIdx);
         card->installEventFilter(this);
-        auto* cl = new QVBoxLayout(card);
-        cl->setContentsMargins(18, 14, 18, 14);
-        cl->setSpacing(10);
 
+        auto* cl = new QVBoxLayout(card);
+        cl->setContentsMargins(16, 12, 16, 12);
+        cl->setSpacing(8);
+
+        // Header row: label | stem badge | clear
         auto* top = new QHBoxLayout();
-        auto* lbl = new QLabel("DECK A  ·  VOCALS");
+        auto* lbl = new QLabel(isVoc ? "DECK A  ·  VOCALS" : "DECK B  ·  INSTRUMENTAL");
         lbl->setObjectName("sectionLabel");
-        qmVocStatus_ = new QLabel("—");
-        qmVocStatus_->setObjectName("mono");
+        auto* stLbl = new QLabel("—");
+        stLbl->setObjectName("mono");
+        auto* clrBtn = new IconButton(IconId::Close);
+        clrBtn->setFixedSize(22, 22);
+        clrBtn->setIconSizePx(11);
+        clrBtn->setToolTip(isVoc ? "Clear vocal deck" : "Clear instrumental deck");
+        clrBtn->setAccessibleName(isVoc ? "Clear Vocal Track" : "Clear Instrumental Track");
+        connect(clrBtn, &IconButton::clicked, this, [this, isVoc]() {
+            loadQuickMashupTrack(QString(), isVoc);
+        });
         top->addWidget(lbl);
         top->addStretch();
-        top->addWidget(qmVocStatus_);
+        top->addWidget(stLbl);
+        top->addWidget(clrBtn);
         cl->addLayout(top);
 
-        qmVocCombo_ = makeDeckCombo();
-        connect(qmVocCombo_, qOverload<int>(&QComboBox::activated), this, [this](int idx) {
-            if (updating_) return;
-            qmVocKey_ = qmVocCombo_->itemData(idx).toString();
-            loadTrackIntoLane(0, qmVocKey_);
-            syncQuickMashupUi();
-            refreshMashupMatches();
+        // Selected track hero row: 64x64 rounded cover + title/artist + BPM/Key
+        auto* hero = new QHBoxLayout();
+        hero->setSpacing(12);
+        auto* artLbl = new QLabel();
+        artLbl->setFixedSize(64, 64);
+        artLbl->setPixmap(makeRoundedCover(QPixmap(), 64, devicePixelRatioF(), themePalette()));
+        hero->addWidget(artLbl);
+
+        auto* metaCol = new QVBoxLayout();
+        metaCol->setSpacing(2);
+        auto* titleLbl = new QLabel(isVoc ? "No vocal track selected" : "No instrumental track selected");
+        titleLbl->setFont(makeUiFont(13, QFont::DemiBold));
+        auto* subLbl = new QLabel("Search below or drag from Library");
+        subLbl->setObjectName("mono");
+        subLbl->setWordWrap(true);
+        metaCol->addStretch();
+        metaCol->addWidget(titleLbl);
+        metaCol->addWidget(subLbl);
+        metaCol->addStretch();
+        hero->addLayout(metaCol, 1);
+        cl->addLayout(hero);
+
+        // Dedicated search bar for this deck
+        auto* search = makeSearchBar(
+            isVoc ? "Search vocals track (title, artist, album)..." : "Search instrumental track (title, artist, album)...",
+            isVoc ? "Vocals Track Search" : "Instrumental Track Search");
+        connect(search, &QLineEdit::textChanged, this, [this, deckIdx]() {
+            populateQuickMashupList(deckIdx);
         });
-        cl->addWidget(qmVocCombo_);
+        cl->addWidget(search);
 
-        qmVocMeta_ = new QLabel("Drop any track from Library or pick above");
-        qmVocMeta_->setObjectName("mono");
-        cl->addWidget(qmVocMeta_);
-
-        // Spacer matching Deck B's Drums/Bass/Other row so both sliders & meters align horizontally
-        auto* alignSpacer = new QLabel("Isolated Vocal Stem  ·  Lead");
-        alignSpacer->setObjectName("subtle");
-        alignSpacer->setFixedHeight(26);
-        cl->addWidget(alignSpacer);
-
-        auto* gRow = new QHBoxLayout();
-        auto* gLbl = new QLabel("VOCAL LEVEL");
-        gLbl->setObjectName("sectionLabel");
-        gLbl->setFixedWidth(82);
-        qmVocGain_ = new QSlider(Qt::Horizontal);
-        qmVocGain_->setRange(-240, 60);
-        qmVocGain_->setValue(0);
-        connect(qmVocGain_, &QSlider::valueChanged, this, [this](int v) {
-            qmVocGainDb_ = static_cast<double>(v) / 10.0;
-            if (!updating_) applyMashupGains();
+        // Visual track picker list with 34x34 album artwork thumbnails
+        auto* list = new QListWidget();
+        list->setIconSize(QSize(34, 34));
+        list->setMinimumHeight(92);
+        list->setMaximumHeight(112);
+        list->setAccessibleName(isVoc ? "Vocals Track Results" : "Instrumental Track Results");
+        list->setStyleSheet("QListWidget { border: 1px solid rgba(142,150,164,0.18); border-radius: 6px; padding: 2px; }");
+        SmoothScrollFilter::attach(list);
+        connect(list, &QListWidget::itemClicked, this, [this, isVoc](QListWidgetItem* item) {
+            if (!item) return;
+            const QString key = item->data(Qt::UserRole).toString();
+            if (!key.isEmpty()) loadQuickMashupTrack(key, isVoc);
         });
-        gRow->addWidget(gLbl);
-        gRow->addWidget(qmVocGain_, 1);
-        cl->addLayout(gRow);
+        cl->addWidget(list);
 
-        qmVocMeter_ = new QProgressBar();
-        qmVocMeter_->setRange(0, 100);
-        qmVocMeter_->setValue(0);
-        qmVocMeter_->setTextVisible(false);
-        qmVocMeter_->setFixedHeight(4);
-        cl->addWidget(qmVocMeter_);
-        decksRow->addWidget(card, 1);
-    }
-
-    // Deck B: INSTRUMENTAL
-    {
-        auto* card = new QFrame();
-        card->setObjectName("rackModule");
-        card->setAcceptDrops(true);
-        card->setProperty("remixMashupDeck", 1);
-        card->installEventFilter(this);
-        auto* cl = new QVBoxLayout(card);
-        cl->setContentsMargins(18, 14, 18, 14);
-        cl->setSpacing(10);
-
-        auto* top = new QHBoxLayout();
-        auto* lbl = new QLabel("DECK B  ·  INSTRUMENTAL");
-        lbl->setObjectName("sectionLabel");
-        qmInstStatus_ = new QLabel("—");
-        qmInstStatus_->setObjectName("mono");
-        top->addWidget(lbl);
-        top->addStretch();
-        top->addWidget(qmInstStatus_);
-        cl->addLayout(top);
-
-        qmInstCombo_ = makeDeckCombo();
-        connect(qmInstCombo_, qOverload<int>(&QComboBox::activated), this, [this](int idx) {
-            if (updating_) return;
-            qmInstKey_ = qmInstCombo_->itemData(idx).toString();
-            for (int lane = 1; lane < kRemixLanes; ++lane) {
-                loadTrackIntoLane(lane, qmInstKey_);
-            }
-            syncQuickMashupUi();
-            refreshMashupMatches();
-        });
-        cl->addWidget(qmInstCombo_);
-
-        qmInstMeta_ = new QLabel("Drop any track from Library or pick above");
-        qmInstMeta_->setObjectName("mono");
-        cl->addWidget(qmInstMeta_);
-
+        // Backing element toggles on Deck B (matching spacer on Deck A for crisp alignment)
         auto* elemRow = new QHBoxLayout();
         elemRow->setSpacing(6);
-        auto makeElemBtn = [this](const QString& txt, int lane) {
-            auto* b = new QPushButton(txt);
-            b->setCheckable(true);
-            b->setChecked(true);
-            b->setFixedHeight(26);
-            b->setStyleSheet(
-                "QPushButton { padding: 0px 10px; border-radius: 5px; font-size: 11px; "
-                "border: 1px solid rgba(142,150,164,0.35); background: transparent; color: rgba(142,150,164,0.9); }"
-                "QPushButton:checked { border: 1px solid rgba(232,80,26,0.70); background: rgba(232,80,26,0.14); color: #E8501A; font-weight: 600; }");
-            connect(b, &QPushButton::toggled, this, [this, lane](bool on) {
-                if (updating_) return;
-                config_.lanes[lane].muted = !on;
-                pushLiveParams();
-            });
-            return b;
-        };
-        qmDrumsBtn_ = makeElemBtn("Drums", 1);
-        qmBassBtn_  = makeElemBtn("Bass",  2);
-        qmOtherBtn_ = makeElemBtn("Other", 3);
-        elemRow->addWidget(qmDrumsBtn_);
-        elemRow->addWidget(qmBassBtn_);
-        elemRow->addWidget(qmOtherBtn_);
-        elemRow->addStretch();
+        if (isVoc) {
+            auto* sp = new QLabel("Isolated Lead Vocal  ·  Individual Speed");
+            sp->setObjectName("subtle");
+            sp->setFixedHeight(24);
+            elemRow->addWidget(sp);
+            elemRow->addStretch();
+        } else {
+            auto makeElemBtn = [this](const QString& txt, int lane) {
+                auto* b = new QPushButton(txt);
+                b->setCheckable(true);
+                b->setChecked(true);
+                b->setFixedHeight(24);
+                b->setAccessibleName(txt + " Stem Toggle");
+                b->setStyleSheet(
+                    "QPushButton { padding: 0px 10px; border-radius: 5px; font-size: 11px; "
+                    "border: 1px solid rgba(142,150,164,0.35); background: transparent; color: rgba(142,150,164,0.9); }"
+                    "QPushButton:checked { border: 1px solid rgba(232,80,26,0.70); background: rgba(232,80,26,0.14); color: #E8501A; font-weight: 600; }");
+                connect(b, &QPushButton::toggled, this, [this, lane](bool on) {
+                    if (updating_) return;
+                    config_.lanes[lane].muted = !on;
+                    pushLiveParams();
+                });
+                return b;
+            };
+            qmDrumsBtn_ = makeElemBtn("Drums", 1);
+            qmBassBtn_  = makeElemBtn("Bass",  2);
+            qmOtherBtn_ = makeElemBtn("Other", 3);
+            elemRow->addWidget(qmDrumsBtn_);
+            elemRow->addWidget(qmBassBtn_);
+            elemRow->addWidget(qmOtherBtn_);
+            elemRow->addStretch();
+        }
         cl->addLayout(elemRow);
 
+        // Individual per-deck Speed (default 1.00x), Pitch (default 0.0 st), and 1x Reset
+        auto* spRow = new QHBoxLayout();
+        spRow->setSpacing(10);
+        auto* speedScrub = new NumericScrubberWidget("SPEED", 0.50, 1.50, 1.00, "×", 2, false);
+        speedScrub->setFixedWidth(96);
+        auto* pitchScrub = new NumericScrubberWidget("PITCH", -12.0, 12.0, 0.0, "st", 1, true);
+        pitchScrub->setFixedWidth(92);
+        auto* rstBtn = new QPushButton("1× Reset");
+        rstBtn->setFixedHeight(24);
+        rstBtn->setToolTip("Reset this deck to its original natural speed (1.00×) and pitch (0.0 st)");
+        connect(speedScrub, &NumericScrubberWidget::valueChanged, this, [this, isVoc](double v) {
+            if (updating_) return;
+            if (isVoc) config_.lanes[0].manualTempoRatio = v;
+            else for (int l = 1; l < kRemixLanes; ++l) config_.lanes[l].manualTempoRatio = v;
+            pushLiveParams();
+        });
+        connect(pitchScrub, &NumericScrubberWidget::valueChanged, this, [this, isVoc](double v) {
+            if (updating_) return;
+            if (isVoc) config_.lanes[0].manualPitchSemitones = v;
+            else for (int l = 1; l < kRemixLanes; ++l) config_.lanes[l].manualPitchSemitones = v;
+            pushLiveParams();
+        });
+        connect(rstBtn, &QPushButton::clicked, this, [this, isVoc, speedScrub, pitchScrub]() {
+            if (isVoc) {
+                config_.lanes[0].manualTempoRatio = 1.0;
+                config_.lanes[0].manualPitchSemitones = 0.0;
+            } else {
+                for (int l = 1; l < kRemixLanes; ++l) {
+                    config_.lanes[l].manualTempoRatio = 1.0;
+                    config_.lanes[l].manualPitchSemitones = 0.0;
+                }
+            }
+            updating_ = true;
+            speedScrub->setValue(1.0);
+            pitchScrub->setValue(0.0);
+            updating_ = false;
+            pushLiveParams();
+        });
+        spRow->addWidget(speedScrub);
+        spRow->addWidget(pitchScrub);
+        spRow->addStretch();
+        spRow->addWidget(rstBtn);
+        cl->addLayout(spRow);
+
+        // Level slider + meter bar
         auto* gRow = new QHBoxLayout();
-        auto* gLbl = new QLabel("INST LEVEL");
+        auto* gLbl = new QLabel(isVoc ? "LEVEL" : "LEVEL");
         gLbl->setObjectName("sectionLabel");
-        gLbl->setFixedWidth(82);
-        qmInstGain_ = new QSlider(Qt::Horizontal);
-        qmInstGain_->setRange(-240, 60);
-        qmInstGain_->setValue(0);
-        connect(qmInstGain_, &QSlider::valueChanged, this, [this](int v) {
-            qmInstGainDb_ = static_cast<double>(v) / 10.0;
+        gLbl->setFixedWidth(44);
+        auto* gSlider = new QSlider(Qt::Horizontal);
+        gSlider->setRange(-240, 60);
+        gSlider->setValue(0);
+        gSlider->setAccessibleName(isVoc ? "Vocals Level" : "Instrumental Level");
+        connect(gSlider, &QSlider::valueChanged, this, [this, isVoc](int v) {
+            if (isVoc) qmVocGainDb_ = static_cast<double>(v) / 10.0;
+            else qmInstGainDb_ = static_cast<double>(v) / 10.0;
             if (!updating_) applyMashupGains();
         });
         gRow->addWidget(gLbl);
-        gRow->addWidget(qmInstGain_, 1);
+        gRow->addWidget(gSlider, 1);
         cl->addLayout(gRow);
 
-        qmInstMeter_ = new QProgressBar();
-        qmInstMeter_->setRange(0, 100);
-        qmInstMeter_->setValue(0);
-        qmInstMeter_->setTextVisible(false);
-        qmInstMeter_->setFixedHeight(4);
-        cl->addWidget(qmInstMeter_);
-        decksRow->addWidget(card, 1);
-    }
+        auto* meter = new QProgressBar();
+        meter->setRange(0, 100);
+        meter->setValue(0);
+        meter->setTextVisible(false);
+        meter->setFixedHeight(4);
+        cl->addWidget(meter);
+
+        if (isVoc) {
+            qmVocArt_ = artLbl; qmVocTitle_ = titleLbl; qmVocStatus_ = stLbl;
+            qmVocMeta_ = subLbl; qmVocSearch_ = search; qmVocList_ = list;
+            qmVocGain_ = gSlider; qmVocSpeed_ = speedScrub; qmVocPitch_ = pitchScrub;
+            qmVocMeter_ = meter;
+        } else {
+            qmInstArt_ = artLbl; qmInstTitle_ = titleLbl; qmInstStatus_ = stLbl;
+            qmInstMeta_ = subLbl; qmInstSearch_ = search; qmInstList_ = list;
+            qmInstGain_ = gSlider; qmInstSpeed_ = speedScrub; qmInstPitch_ = pitchScrub;
+            qmInstMeter_ = meter;
+        }
+        return card;
+    };
+
+    decksRow->addWidget(buildDeckCard(0), 1);
+    decksRow->addWidget(buildDeckCard(1), 1);
     lay->addLayout(decksRow);
 
-    // Blend & Sync Console
+    // Blend & Transport Console
     auto* console = new QFrame();
     console->setObjectName("rackModule");
     auto* conLay = new QVBoxLayout(console);
-    conLay->setContentsMargins(18, 14, 18, 14);
-    conLay->setSpacing(12);
+    conLay->setContentsMargins(16, 10, 16, 10);
+    conLay->setSpacing(8);
 
     auto* actRow = new QHBoxLayout();
-    actRow->setSpacing(12);
+    actRow->setSpacing(8);
 
     qmMixBtn_ = new QPushButton("Mix && Play");
     qmMixBtn_->setFixedHeight(32);
-    qmMixBtn_->setMinimumWidth(120);
+    qmMixBtn_->setMinimumWidth(104);
+    qmMixBtn_->setAccessibleName("Mix and Play Mashup");
     qmMixBtn_->setStyleSheet(
         "QPushButton { background: #E8501A; color: #FFFFFF; border: none; border-radius: 6px; "
         "font-weight: 600; padding: 0px 16px; }"
@@ -734,13 +822,37 @@ QWidget* RemixStudioWidget::buildQuickMashupPage() {
     connect(qmMixBtn_, &QPushButton::clicked, this, &RemixStudioWidget::mixAndPlayQuickMashup);
     actRow->addWidget(qmMixBtn_);
 
-    auto* swapBtn = new QPushButton("Swap Vocals ↔ Inst");
+    qmCancelBtn_ = new QPushButton("Cancel");
+    qmCancelBtn_->setFixedHeight(32);
+    qmCancelBtn_->hide();
+    connect(qmCancelBtn_, &QPushButton::clicked, this, [this]() {
+        cancelWork_->store(true);
+        statusLabel_->setText("Cancelling stem separation...");
+    });
+    actRow->addWidget(qmCancelBtn_);
+
+    auto* swapBtn = new QPushButton("Swap A ↔ B");
     swapBtn->setFixedHeight(32);
+    swapBtn->setToolTip("Swap Vocals and Instrumental tracks");
     connect(swapBtn, &QPushButton::clicked, this, &RemixStudioWidget::swapMashupDecks);
     actRow->addWidget(swapBtn);
 
+    qmSyncToggle_ = new TactileToggleWidget("Sync Tempo");
+    qmSyncToggle_->setChecked(false);
+    qmSyncToggle_->setToolTip("OFF by default: each song stays at its own natural BPM/speed unless enabled");
+    connect(qmSyncToggle_, &TactileToggleWidget::toggled, this, [this](bool on) {
+        if (updating_) return;
+        config_.autoSync = on;
+        if (autoSyncTog_) autoSyncTog_->setChecked(on);
+        if (qmBpmScrub_) qmBpmScrub_->setEnabled(on);
+        if (qmKeyMatchCombo_) qmKeyMatchCombo_->setEnabled(on);
+        pushLiveParams();
+    });
+    actRow->addWidget(qmSyncToggle_);
+
     qmBpmScrub_ = new NumericScrubberWidget("MASTER BPM", 60.0, 180.0, 120.0, "BPM", 1, false);
-    qmBpmScrub_->setFixedWidth(116);
+    qmBpmScrub_->setFixedWidth(102);
+    qmBpmScrub_->setEnabled(false);
     connect(qmBpmScrub_, &NumericScrubberWidget::valueChanged, this, [this](double v) {
         if (updating_) return;
         config_.masterBpm = v;
@@ -749,25 +861,25 @@ QWidget* RemixStudioWidget::buildQuickMashupPage() {
     });
     actRow->addWidget(qmBpmScrub_);
 
-    auto* kmCol = new QVBoxLayout();
-    kmCol->setSpacing(2);
-    auto* kmLbl = new QLabel("KEY MATCH");
-    kmLbl->setObjectName("sectionLabel");
     qmKeyMatchCombo_ = new QComboBox();
-    qmKeyMatchCombo_->setMinimumWidth(150);
+    qmKeyMatchCombo_->setMinimumWidth(176);
+    qmKeyMatchCombo_->setEnabled(false);
     qmKeyMatchCombo_->addItem("Match Instrumental", 0);
     qmKeyMatchCombo_->addItem("Match Vocals", 1);
     qmKeyMatchCombo_->addItem("Original (No Lock)", 2);
+    qmKeyMatchCombo_->setCurrentIndex(2);
     connect(qmKeyMatchCombo_, qOverload<int>(&QComboBox::currentIndexChanged), this, [this](int idx) {
         if (updating_) return;
         qmKeyMatchMode_ = idx;
         syncQuickMashupUi();
         pushLiveParams();
     });
-    kmCol->addWidget(kmLbl);
-    kmCol->addWidget(qmKeyMatchCombo_);
-    actRow->addLayout(kmCol);
+    actRow->addWidget(qmKeyMatchCombo_);
     actRow->addStretch();
+
+    qmGpuHint_ = new QLabel();
+    qmGpuHint_->setObjectName("mono");
+    actRow->addWidget(qmGpuHint_);
     conLay->addLayout(actRow);
 
     auto* blendRow = new QHBoxLayout();
@@ -777,6 +889,7 @@ QWidget* RemixStudioWidget::buildQuickMashupPage() {
     qmBlendSlider_ = new QSlider(Qt::Horizontal);
     qmBlendSlider_->setRange(-100, 100);
     qmBlendSlider_->setValue(0);
+    qmBlendSlider_->setAccessibleName("Vocals to Instrumental Crossfader");
     connect(qmBlendSlider_, &QSlider::valueChanged, this, [this](int v) {
         qmBlend_ = static_cast<double>(v) / 100.0;
         if (!updating_) applyMashupGains();
@@ -797,12 +910,12 @@ QWidget* RemixStudioWidget::buildQuickMashupPage() {
     conLay->addWidget(qmProgBar_);
     lay->addWidget(console);
 
-    // Compatible Library Matches Strip
+    // Compact Compatible Library Matches Strip
     auto* matchCard = new QFrame();
     matchCard->setObjectName("rackModule");
     auto* mLay = new QVBoxLayout(matchCard);
-    mLay->setContentsMargins(18, 12, 18, 14);
-    mLay->setSpacing(8);
+    mLay->setContentsMargins(16, 10, 16, 10);
+    mLay->setSpacing(6);
 
     auto* mHdr = new QHBoxLayout();
     auto* mTitle = new QLabel("COMPATIBLE IN LIBRARY");
@@ -816,23 +929,20 @@ QWidget* RemixStudioWidget::buildQuickMashupPage() {
     mLay->addLayout(mHdr);
 
     qmMatchesList_ = new QListWidget();
-    qmMatchesList_->setMinimumHeight(140);
-    qmMatchesList_->setMaximumHeight(220);
+    qmMatchesList_->setMinimumHeight(60);
+    qmMatchesList_->setMaximumHeight(92);
     SmoothScrollFilter::attach(qmMatchesList_);
     connect(qmMatchesList_, &QListWidget::itemDoubleClicked, this, [this](QListWidgetItem* item) {
         if (!item) return;
         const QString key = item->data(Qt::UserRole).toString();
         if (key.isEmpty()) return;
-        // Load into opposing deck if one is empty, otherwise replace Instrumental
-        if (qmVocKey_.isEmpty()) {
-            loadQuickMashupTrack(key, true);
-        } else {
-            loadQuickMashupTrack(key, false);
-        }
+        loadQuickMashupTrack(key, qmVocKey_.isEmpty());
     });
     mLay->addWidget(qmMatchesList_);
-    lay->addWidget(matchCard, 1);
+    lay->addWidget(matchCard);
+    lay->addStretch();
 
+    updateGpuHint();
     scroll->setWidget(page);
     return scroll;
 }
@@ -866,6 +976,28 @@ void RemixStudioWidget::refreshModuleStatus() {
     const bool ready = modules_ && modules_->isInstalled("remix")
         && StemSeparator::moduleAvailable(modules_->moduleDir("remix").toStdString());
     if (moduleBanner_) moduleBanner_->setVisible(!ready);
+    updateGpuHint();
+}
+
+void RemixStudioWidget::updateGpuHint() {
+    if (!qmGpuHint_) return;
+    const GpuInfo gpu = StemSeparator::detectDiscreteGpu();
+    if (!gpu.available) {
+        qmGpuHint_->setText("CPU");
+        qmGpuHint_->setToolTip("No discrete GPU detected");
+        return;
+    }
+    const std::string modDir = modules_ ? modules_->moduleDir("remix").toStdString() : std::string();
+    const bool hasCuda = StemSeparator::moduleHasCudaEp(modDir);
+    if (hasCuda) {
+        qmGpuHint_->setText("CUDA Ready");
+        qmGpuHint_->setToolTip(QString::fromStdString(gpu.name) + " with CUDA Execution Provider");
+    } else if (!modDir.empty() && StemSeparator::moduleAvailable(modDir)) {
+        qmGpuHint_->setText("CPU-only Module");
+        qmGpuHint_->setToolTip("Installed Remix module lacks CUDA EP. Run: ./packaging/build-module-remix.sh --fetch --cuda --bundle-cuda-runtime");
+    } else {
+        qmGpuHint_->setText("Module Not Installed");
+    }
 }
 
 void RemixStudioWidget::refreshLibraryTracks() {
@@ -886,22 +1018,9 @@ void RemixStudioWidget::refreshLibraryTracks() {
         }
         cb->setCurrentIndex(sel);
     }
-    auto populateQmCombo = [&](QComboBox* cb, const QString& curKey) {
-        if (!cb) return;
-        cb->clear();
-        cb->addItem("— Select Track —", QString());
-        int sel = 0;
-        for (size_t t = 0; t < tracks_.size(); ++t) {
-            const auto& tr = tracks_[t];
-            const QString key = QString::fromStdString(tr.effectiveKey());
-            cb->addItem(QString::fromStdString(tr.displayTitle() + " — " + tr.displayArtist()), key);
-            if (!curKey.isEmpty() && key == curKey) sel = static_cast<int>(t) + 1;
-        }
-        cb->setCurrentIndex(sel);
-    };
-    populateQmCombo(qmVocCombo_, qmVocKey_);
-    populateQmCombo(qmInstCombo_, qmInstKey_);
     updating_ = false;
+    populateQuickMashupList(0);
+    populateQuickMashupList(1);
     syncQuickMashupUi();
     refreshMashupMatches();
 }
@@ -1274,48 +1393,152 @@ void RemixStudioWidget::loadQuickMashupTrack(const QString& segmentKey, bool asV
     refreshMashupMatches();
 }
 
+void RemixStudioWidget::populateQuickMashupList(int deck) {
+    QListWidget* list = (deck == 0) ? qmVocList_ : qmInstList_;
+    QLineEdit* search = (deck == 0) ? qmVocSearch_ : qmInstSearch_;
+    if (!list) return;
+    const QString q = search ? search->text().trimmed() : QString();
+    const QString curKey = (deck == 0) ? qmVocKey_ : qmInstKey_;
+    const std::string cacheRoot = SettingsStore::stemCacheDir().toStdString();
+    const double dpr = devicePixelRatioF();
+    const auto& pal = themePalette();
+    const QPixmap placeholder = makeRoundedCover(QPixmap(), 34, dpr, pal);
+
+    list->clear();
+    int shown = 0;
+    for (const auto& tr : tracks_) {
+        const QString title = QString::fromStdString(tr.displayTitle());
+        const QString artist = QString::fromStdString(tr.displayArtist());
+        const QString album = QString::fromStdString(tr.displayAlbum());
+        if (!q.isEmpty()
+            && !title.contains(q, Qt::CaseInsensitive)
+            && !artist.contains(q, Qt::CaseInsensitive)
+            && !album.contains(q, Qt::CaseInsensitive)) {
+            continue;
+        }
+        const QString key = QString::fromStdString(tr.effectiveKey());
+        const QString path = QString::fromStdString(tr.path);
+        const bool cachedStem = StemSeparator::cachedStemsForTrack(tr.path, cacheRoot).complete();
+        QString label = title + "\n" + artist + "  ·  " + formatTimeSec(tr.durationSec);
+        if (cachedStem) label += "  ·  STEM";
+        const QPixmap pm = artCache_.contains(path) ? makeRoundedCover(artCache_.value(path), 34, dpr, pal) : placeholder;
+        auto* item = new QListWidgetItem(QIcon(pm), label);
+        item->setData(Qt::UserRole, key);
+        item->setData(Qt::UserRole + 1, path);
+        list->addItem(item);
+        if (!curKey.isEmpty() && key == curKey) list->setCurrentItem(item);
+        if (!artCache_.contains(path) && shown < 24) requestDeckArtworkAsync(path);
+        if (++shown >= 80) break;
+    }
+    if (list->count() == 0) {
+        auto* empty = new QListWidgetItem(q.isEmpty() ? "Add music folders in Library first." : "No matching tracks.");
+        empty->setFlags(Qt::NoItemFlags);
+        list->addItem(empty);
+    }
+}
+
+void RemixStudioWidget::requestDeckArtworkAsync(const QString& path) {
+    if (path.isEmpty() || artCache_.contains(path)) return;
+    artCache_.insert(path, QPixmap()); // mark in-flight
+    const uint64_t gen = artGen_.load();
+    QPointer<RemixStudioWidget> self(this);
+    auto alive = alive_;
+    std::thread([self, alive, gen, path]() {
+        const auto art = MetadataReader::extractArtwork(path.toStdString());
+        if (art.empty() || !alive->load()) return;
+        QImage img;
+        if (!img.loadFromData(art.bytes.data(), static_cast<int>(art.bytes.size()))) return;
+        const QImage scaled = img.scaled(128, 128, Qt::KeepAspectRatioByExpanding, Qt::SmoothTransformation);
+        QMetaObject::invokeMethod(qApp, [self, alive, gen, path, scaled]() {
+            if (!alive->load() || !self || gen != self->artGen_.load()) return;
+            const QPixmap pm = QPixmap::fromImage(scaled);
+            self->artCache_.insert(path, pm);
+            const double dpr = self->devicePixelRatioF();
+            const auto& pal = themePalette();
+            const QIcon icon34(makeRoundedCover(pm, 34, dpr, pal));
+            for (QListWidget* lw : {self->qmVocList_, self->qmInstList_}) {
+                if (!lw) continue;
+                for (int i = 0; i < lw->count(); ++i) {
+                    if (auto* it = lw->item(i); it && it->data(Qt::UserRole + 1).toString() == path) {
+                        it->setIcon(icon34);
+                    }
+                }
+            }
+            if (self->db_) {
+                TrackRecord tr;
+                if (!self->qmVocKey_.isEmpty() && self->db_->trackBySegmentKey(self->qmVocKey_.toStdString(), tr)
+                    && QString::fromStdString(tr.path) == path && self->qmVocArt_) {
+                    self->qmVocArt_->setPixmap(makeRoundedCover(pm, 64, dpr, pal));
+                }
+                if (!self->qmInstKey_.isEmpty() && self->db_->trackBySegmentKey(self->qmInstKey_.toStdString(), tr)
+                    && QString::fromStdString(tr.path) == path && self->qmInstArt_) {
+                    self->qmInstArt_->setPixmap(makeRoundedCover(pm, 64, dpr, pal));
+                }
+            }
+        }, Qt::QueuedConnection);
+    }).detach();
+}
+
+void RemixStudioWidget::updateDeckHeroArt(int deck, const QString& path) {
+    QLabel* artLbl = (deck == 0) ? qmVocArt_ : qmInstArt_;
+    if (!artLbl) return;
+    const double dpr = devicePixelRatioF();
+    const auto& pal = themePalette();
+    if (!path.isEmpty() && artCache_.contains(path) && !artCache_.value(path).isNull()) {
+        artLbl->setPixmap(makeRoundedCover(artCache_.value(path), 64, dpr, pal));
+    } else {
+        artLbl->setPixmap(makeRoundedCover(QPixmap(), 64, dpr, pal));
+        if (!path.isEmpty()) requestDeckArtworkAsync(path);
+    }
+}
+
 void RemixStudioWidget::syncQuickMashupUi() {
     updating_ = true;
-    auto findIdx = [](QComboBox* cb, const QString& key) {
-        if (!cb || key.isEmpty()) return 0;
-        for (int i = 1; i < cb->count(); ++i) {
-            if (cb->itemData(i).toString() == key) return i;
-        }
-        return 0;
-    };
-    if (qmVocCombo_) qmVocCombo_->setCurrentIndex(findIdx(qmVocCombo_, qmVocKey_));
-    if (qmInstCombo_) qmInstCombo_->setCurrentIndex(findIdx(qmInstCombo_, qmInstKey_));
-
-    auto describeLane = [this](const StemLaneConfig& l, QLabel* stLbl, QLabel* metaLbl) {
-        if (!stLbl || !metaLbl) return;
+    auto describeDeck = [this](int deck, const StemLaneConfig& l, QLabel* titleLbl, QLabel* stLbl, QLabel* metaLbl,
+                               NumericScrubberWidget* speedS, NumericScrubberWidget* pitchS) {
+        if (!stLbl || !metaLbl || !titleLbl) return;
         if (l.trackKey.empty()) {
+            titleLbl->setText(deck == 0 ? "No vocal track selected" : "No instrumental track selected");
             stLbl->setText("—");
-            metaLbl->setText("Drop any track from Library or pick above");
+            metaLbl->setText("Search below or drag from Library");
+            updateDeckHeroArt(deck, QString());
+            if (speedS) speedS->setValue(l.manualTempoRatio);
+            if (pitchS) pitchS->setValue(l.manualPitchSemitones);
             return;
         }
+        TrackRecord tr;
+        const bool ok = db_ && db_->trackBySegmentKey(l.trackKey, tr);
+        titleLbl->setText(ok ? QString::fromStdString(tr.displayTitle()) : QString::fromStdString(l.trackTitle));
         const bool isStem = QString::fromStdString(l.stemPath).contains("/stems/");
         stLbl->setText(isStem ? "STEM CACHED" : "FULL TRACK");
         QStringList m;
+        if (ok) m << QString::fromStdString(tr.displayArtist());
         if (l.sourceBpm > 10.0) m << QString("%1 BPM").arg(l.sourceBpm, 0, 'f', 1);
-        if (l.sourceKey >= 0) m << QString::fromStdString(BpmKeyAnalyzer::keyName(l.sourceKey));
-        metaLbl->setText(m.isEmpty() ? "Ready — BPM/Key analyzed on Mix & Play" : m.join("  ·  "));
+        if (l.sourceKey >= 0) m << QString::fromStdString(BpmKeyAnalyzer::keyShortName(l.sourceKey));
+        metaLbl->setText(m.isEmpty() ? "Natural speed (1.00×)" : m.join("  ·  "));
+        if (ok) updateDeckHeroArt(deck, QString::fromStdString(tr.path));
+        if (speedS) speedS->setValue(l.manualTempoRatio);
+        if (pitchS) pitchS->setValue(l.manualPitchSemitones);
     };
-    describeLane(config_.lanes[0], qmVocStatus_, qmVocMeta_);
-    describeLane(config_.lanes[1], qmInstStatus_, qmInstMeta_);
+    describeDeck(0, config_.lanes[0], qmVocTitle_, qmVocStatus_, qmVocMeta_, qmVocSpeed_, qmVocPitch_);
+    describeDeck(1, config_.lanes[1], qmInstTitle_, qmInstStatus_, qmInstMeta_, qmInstSpeed_, qmInstPitch_);
 
     if (qmDrumsBtn_) qmDrumsBtn_->setChecked(!config_.lanes[1].muted);
     if (qmBassBtn_)  qmBassBtn_->setChecked(!config_.lanes[2].muted);
     if (qmOtherBtn_) qmOtherBtn_->setChecked(!config_.lanes[3].muted);
-    if (qmBpmScrub_) qmBpmScrub_->setValue(config_.masterBpm);
+    if (qmSyncToggle_) qmSyncToggle_->setChecked(config_.autoSync);
+    if (qmBpmScrub_) { qmBpmScrub_->setValue(config_.masterBpm); qmBpmScrub_->setEnabled(config_.autoSync); }
+    if (qmKeyMatchCombo_) { qmKeyMatchCombo_->setCurrentIndex(qmKeyMatchMode_); qmKeyMatchCombo_->setEnabled(config_.autoSync); }
 
-    if (qmKeyMatchMode_ == 0 && config_.lanes[1].sourceKey >= 0) {
-        config_.masterKey = config_.lanes[1].sourceKey;
-    } else if (qmKeyMatchMode_ == 1 && config_.lanes[0].sourceKey >= 0) {
-        config_.masterKey = config_.lanes[0].sourceKey;
-    } else if (qmKeyMatchMode_ == 2) {
+    if (config_.autoSync) {
+        if (qmKeyMatchMode_ == 0 && config_.lanes[1].sourceKey >= 0) config_.masterKey = config_.lanes[1].sourceKey;
+        else if (qmKeyMatchMode_ == 1 && config_.lanes[0].sourceKey >= 0) config_.masterKey = config_.lanes[0].sourceKey;
+        else config_.masterKey = -1;
+    } else {
         config_.masterKey = -1;
     }
     updating_ = false;
+    updateGpuHint();
 }
 
 void RemixStudioWidget::applyMashupGains() {
@@ -1468,6 +1691,7 @@ void RemixStudioWidget::mixAndPlayQuickMashup() {
 
     busySeparating_ = true;
     if (qmMixBtn_) qmMixBtn_->setEnabled(false);
+    if (qmCancelBtn_) qmCancelBtn_->show();
     if (qmProgBar_) { qmProgBar_->setValue(5); qmProgBar_->show(); }
     auto cancelTok = std::make_shared<std::atomic<bool>>(false);
     cancelWork_ = cancelTok;
@@ -1522,6 +1746,7 @@ void RemixStudioWidget::mixAndPlayQuickMashup() {
             if (!alive->load() || !self) return;
             self->busySeparating_ = false;
             if (self->qmMixBtn_) self->qmMixBtn_->setEnabled(true);
+            if (self->qmCancelBtn_) self->qmCancelBtn_->hide();
             if (self->qmProgBar_) self->qmProgBar_->hide();
             if (cancelTok->load()) return;
 
@@ -1553,9 +1778,7 @@ void RemixStudioWidget::mixAndPlayQuickMashup() {
                     l.sourceKey = instAn.musicalKey;
                 }
             }
-            self->config_.autoSync = true;
-            if (hasInst && instAn.bpm > 10.0) self->config_.masterBpm = instAn.bpm;
-            else if (hasVoc && vocAn.bpm > 10.0) self->config_.masterBpm = vocAn.bpm;
+            // NEVER alter individual track BPM/tempo/pitch automatically — honor user's Sync Tempo & per-deck Speed!
 
             self->syncQuickMashupUi();
             self->syncUiFromConfig();
@@ -1569,10 +1792,16 @@ void RemixStudioWidget::mixAndPlayQuickMashup() {
                 return;
             }
             self->setPlayingState(true);
-            self->statusLabel_->setText(
-                (vocStems.complete() && instStems.complete())
-                    ? QString("Playing synced stem mashup at %1 BPM.").arg(self->config_.masterBpm, 0, 'f', 1)
-                    : QString("Playing mashup (install Remix module for isolated stems)."));
+            const QString gpuNote = QString::fromStdString(StemSeparator::lastGpuFallbackReason());
+            if (vocStems.complete() && instStems.complete()) {
+                QString msg = self->config_.autoSync
+                    ? QString("Playing synced stem mashup (%1 BPM).").arg(self->config_.masterBpm, 0, 'f', 1)
+                    : QString("Playing stem mashup at individual natural speeds.");
+                if (!gpuNote.isEmpty()) msg += "  ·  " + gpuNote;
+                self->statusLabel_->setText(msg);
+            } else {
+                self->statusLabel_->setText("Playing mashup (install Remix module for isolated stems).");
+            }
             emit self->playRemixRequested(self->engine_);
         }, Qt::QueuedConnection);
     }).detach();

@@ -275,6 +275,9 @@ QString buildStylesheet(ThemeMode mode) {
             color: %7;
             font-weight: 600;
         }
+        QPushButton:focus {
+            border-color: %12;
+        }
         QPushButton:disabled {
             color: %9;
             border-color: %10;
@@ -326,6 +329,10 @@ QString buildStylesheet(ThemeMode mode) {
             selection-background-color: %13;
             selection-color: %7;
             outline: none;
+        }
+        QTableWidget:focus, QTableView:focus, QListWidget:focus, QTreeView:focus {
+            border: 1px solid %12;
+            border-radius: 6px;
         }
         QTableWidget::item {
             padding: 0px 8px;

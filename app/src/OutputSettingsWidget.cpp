@@ -498,6 +498,7 @@ OutputSettingsWidget::OutputSettingsWidget(LibraryDatabase* db, ModuleManager* m
     kf->addRow("Ctrl+I", new QLabel("Toggle Studio Inspector"));
     kf->addRow("Ctrl+L", new QLabel("Toggle Focus Lyrics"));
     kf->addRow("Ctrl+M", new QLabel("Toggle Compact Mini-Player"));
+    kf->addRow("Ctrl+1 .. Ctrl+9", new QLabel("Switch Views (Player → Settings)"));
     keyLay->addLayout(kf);
     root->addWidget(keyCard);
     root->addStretch();
@@ -619,6 +620,25 @@ void OutputSettingsWidget::refreshModulesUi() {
         }
 
         lay->addWidget(rowFrame);
+    }
+
+    if (gpuStatusLabel_) {
+        const GpuInfo gpu = StemSeparator::detectDiscreteGpu();
+        if (!gpu.available) {
+            gpuStatusLabel_->setText(QStringLiteral("No discrete GPU detected — CPU mode"));
+        } else {
+            const std::string modDir = modules_ ? modules_->moduleDir("remix").toStdString() : std::string();
+            const bool installed = modules_ && modules_->isInstalled("remix");
+            const bool hasCudaEp = installed && StemSeparator::moduleHasCudaEp(modDir);
+            if (!installed) {
+                gpuStatusLabel_->setText(QString::fromStdString(gpu.name) + " · Remix module not installed");
+            } else if (hasCudaEp) {
+                gpuStatusLabel_->setText(QString::fromStdString(gpu.name) + " · CUDA EP ready");
+            } else {
+                gpuStatusLabel_->setText(QString::fromStdString(gpu.name) + " · CPU-only module installed");
+                gpuStatusLabel_->setToolTip("Rebuild locally with: ./packaging/build-module-remix.sh --fetch --cuda --bundle-cuda-runtime");
+            }
+        }
     }
 }
 

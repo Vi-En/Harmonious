@@ -3,7 +3,7 @@ set -euo pipefail
 
 # Packages the optional MIT-licensed Remix Studio (4-stem ONNX) module for Harmonious.
 # Usage:
-#   ./packaging/build-module-remix.sh --fetch [--cuda] [--fp32]
+#   ./packaging/build-module-remix.sh --fetch [--cuda] [--bundle-cuda-runtime] [--fp32]
 #   ./packaging/build-module-remix.sh /path/to/libonnxruntime.so /path/to/htdemucs.onnx
 # Or place both files in packaging/vendor/remix/lib/libonnxruntime.so and packaging/vendor/remix/models/htdemucs.onnx.
 
@@ -12,23 +12,26 @@ DIST_DIR="${ROOT_DIR}/dist"
 VENDOR_DIR="${ROOT_DIR}/packaging/vendor/remix"
 STAGE="${DIST_DIR}/harmonious-module-remix"
 OUT_TAR="${DIST_DIR}/harmonious-module-remix.tar.gz"
-VERSION="4.0.0"
+VERSION="4.2.0"
 
 ORT_VER="1.20.1"
+ORT_CUDA_VER="1.32.0"
 ORT_CPU_URL="https://github.com/microsoft/onnxruntime/releases/download/v${ORT_VER}/onnxruntime-linux-x64-${ORT_VER}.tgz"
-ORT_GPU_URL="https://github.com/microsoft/onnxruntime/releases/download/v${ORT_VER}/onnxruntime-linux-x64-gpu-${ORT_VER}.tgz"
+ORT_GPU_URL="https://github.com/microsoft/onnxruntime/releases/download/v${ORT_CUDA_VER}/onnxruntime-linux-x64-gpu_cuda12-${ORT_CUDA_VER}.tgz"
 MODEL_FP16_URL="https://huggingface.co/StemSplitio/htdemucs-onnx/resolve/main/htdemucs_fp16weights.onnx"
 MODEL_FP32_URL="https://huggingface.co/StemSplitio/htdemucs-onnx/resolve/main/htdemucs.onnx"
 
 FETCH=0
 USE_CUDA=0
+BUNDLE_CUDA_RT=0
 USE_FP32=0
 POS_ARGS=()
 for arg in "$@"; do
     case "${arg}" in
-        --fetch) FETCH=1 ;;
-        --cuda)  USE_CUDA=1 ;;
-        --fp32)  USE_FP32=1 ;;
+        --fetch)               FETCH=1 ;;
+        --cuda)                USE_CUDA=1 ;;
+        --bundle-cuda-runtime) BUNDLE_CUDA_RT=1 ;;
+        --fp32)                USE_FP32=1 ;;
         -h|--help)
             sed -n '3,10p' "$0"
             exit 0
@@ -45,7 +48,7 @@ if [[ "${FETCH}" -eq 1 ]]; then
     if [[ "${USE_CUDA}" -eq 1 ]]; then
         ORT_URL="${ORT_GPU_URL}"
         OUT_TAR="${DIST_DIR}/harmonious-module-remix-cuda.tar.gz"
-        echo "==> Fetching ONNX Runtime GPU (CUDA) v${ORT_VER}..."
+        echo "==> Fetching ONNX Runtime GPU (CUDA 12) v${ORT_CUDA_VER}..."
     else
         ORT_URL="${ORT_CPU_URL}"
         echo "==> Fetching ONNX Runtime CPU v${ORT_VER}..."
@@ -72,6 +75,64 @@ if [[ "${FETCH}" -eq 1 ]]; then
         if [[ -n "${FIRST_SO}" ]]; then
             cp -fL "${FIRST_SO}" "${VENDOR_DIR}/lib/libonnxruntime.so"
         fi
+    fi
+
+    # Optional self-contained CUDA 12 / cuDNN 9 runtime wheels (local builds only; keeps MIT releases lean)
+    if [[ "${USE_CUDA}" -eq 1 && "${BUNDLE_CUDA_RT}" -eq 1 ]]; then
+        echo "==> Bundling NVIDIA CUDA 12 & cuDNN 9 runtime libs from PyPI wheels..."
+        mkdir -p "${TMP_DL}/cuda_wheels"
+        python3 - "${TMP_DL}/cuda_wheels" "${VENDOR_DIR}/lib" << 'PYEOF'
+import json, os, sys, urllib.request, zipfile
+
+wdir, dst = sys.argv[1], sys.argv[2]
+pkgs = [
+    ("nvidia-cuda-runtime-cu12", None),
+    ("nvidia-cublas-cu12", None),
+    ("nvidia-cufft-cu12", None),
+    ("nvidia-curand-cu12", None),
+    ("nvidia-cuda-nvrtc-cu12", None),
+    ("nvidia-cudnn-cu12", "9."),
+]
+for pkg, ver_prefix in pkgs:
+    meta_url = f"https://pypi.org/pypi/{pkg}/json"
+    print(f"  -> Resolving {pkg}...")
+    with urllib.request.urlopen(meta_url, timeout=60) as resp:
+        data = json.load(resp)
+    chosen_url = None
+    chosen_fn = None
+    def match_files(files):
+        for f in files:
+            fn = f.get("filename", "")
+            if fn.endswith(".whl") and "manylinux" in fn and "x86_64" in fn:
+                return f["url"], fn
+        return None, None
+    latest_ver = data["info"]["version"]
+    if not ver_prefix or latest_ver.startswith(ver_prefix):
+        chosen_url, chosen_fn = match_files(data.get("urls", []))
+    if not chosen_url:
+        rels = data.get("releases", {})
+        cands = [v for v in rels if not ver_prefix or v.startswith(ver_prefix)]
+        cands.sort(key=lambda s: [int(x) if x.isdigit() else 0 for x in s.split(".")[:4]], reverse=True)
+        for v in cands:
+            chosen_url, chosen_fn = match_files(rels[v])
+            if chosen_url:
+                break
+    if not chosen_url:
+        raise RuntimeError(f"Could not find manylinux x86_64 wheel for {pkg}")
+    whl_path = os.path.join(wdir, chosen_fn)
+    print(f"  -> Downloading {chosen_fn}...")
+    urllib.request.urlretrieve(chosen_url, whl_path)
+    with zipfile.ZipFile(whl_path) as zf:
+        for info in zf.infolist():
+            base = os.path.basename(info.filename)
+            if ".so" in base and "/lib/" in info.filename:
+                out_p = os.path.join(dst, base)
+                with zf.open(info) as src, open(out_p, "wb") as out:
+                    out.write(src.read())
+                os.chmod(out_p, 0o755)
+    os.remove(whl_path)
+print("Extracted CUDA 12 / cuDNN 9 runtime shared libraries into", dst)
+PYEOF
     fi
 
     if [[ "${USE_FP32}" -eq 1 ]]; then
@@ -110,6 +171,13 @@ for prov in libonnxruntime_providers_shared.so libonnxruntime_providers_cuda.so 
     if [[ -f "${ORT_DIR}/${prov}" ]]; then
         cp -L "${ORT_DIR}/${prov}" "${STAGE}/lib/${prov}"
         chmod 755 "${STAGE}/lib/${prov}"
+    fi
+done
+# Also bundle any staged CUDA 12 / cuDNN 9 runtime .so files when present
+for cu in "${ORT_DIR}"/libcudart.so* "${ORT_DIR}"/libcublas*.so* "${ORT_DIR}"/libcufft.so* "${ORT_DIR}"/libcurand.so* "${ORT_DIR}"/libnvrtc*.so* "${ORT_DIR}"/libcudnn*.so*; do
+    if [[ -f "${cu}" ]]; then
+        cp -L "${cu}" "${STAGE}/lib/$(basename "${cu}")"
+        chmod 755 "${STAGE}/lib/$(basename "${cu}")"
     fi
 done
 cp -L "${MODEL_FILE}" "${STAGE}/models/htdemucs.onnx"

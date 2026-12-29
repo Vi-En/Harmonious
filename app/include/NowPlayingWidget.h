@@ -6,14 +6,18 @@
 #include "harmonious/library/TrackMetadata.h"
 
 #include <QLabel>
+#include <QListWidget>
 #include <QPixmap>
+#include <QStackedWidget>
 #include <QWidget>
+#include <vector>
 
 namespace harmonious::ui {
 
 class IconButton;
 class LargeArtworkWidget;
 class LyricsWidget;
+class SegmentedSwitchWidget;
 class TrackHeroDisplayWidget;
 
 // Dedicated Main Player listening stage (Braun × Apple Studio editorial clarity + 60 FPS spring motion).
@@ -28,6 +32,9 @@ public:
     void setPlayingState(PlaybackState state);
     void setLyrics(const LyricsDocument& doc, const QString& trackTitle);
     void updateLyricPosition(double posSec);
+    void setTrackAnalysis(double bpm, int musicalKey);
+    void setUpNext(const std::vector<TrackRecord>& queue, int currentIndex);
+    void setRightPanelMode(int mode); // 0=Lyrics, 1=Details
     void setFavorite(bool fav);
     void setFetchStatus(const QString& status);
     void refreshTheme();
@@ -39,29 +46,38 @@ signals:
     void fetchLyricsRequested();
     void fetchArtworkRequested();
     void fetchMetadataRequested();
+    void openInMashupRequested(const harmonious::TrackRecord& track, bool asVocals);
+    void signalPathRequested();
+    void expandLyricsRequested();
+    void jumpToQueueIndexRequested(int queueIndex);
     void seekRequested(double seconds);
 
 private:
-    void setLyricsExpanded(bool expanded);
+    void refreshDetailsPanel();
 
     LargeArtworkWidget* artWidget_ = nullptr;
     TrackHeroDisplayWidget* heroWidget_ = nullptr;
     QLabel* statusLabel_ = nullptr;
     IconButton* favBtn_ = nullptr;
-    IconButton* lyricsToggleBtn_ = nullptr;
-    QWidget* lyricsContainer_ = nullptr;
+    SegmentedSwitchWidget* rightSwitch_ = nullptr;
+    QStackedWidget* rightStack_ = nullptr;
     LyricsWidget* lyricsWidget_ = nullptr;
-    QWidget* lyricsDivider_ = nullptr;
+    QWidget* emptyLyricsBar_ = nullptr;
 
-    SpringValue lyricsReveal_{1.0, SpringParams::Fluid()};
-    uint64_t lyricsAnimSub_ = 0;
+    // Details & Up Next panel (rightStack_ page 1)
+    QLabel* specFormatLabel_ = nullptr;
+    QLabel* specLoudnessLabel_ = nullptr;
+    QLabel* specAnalysisLabel_ = nullptr;
+    QLabel* specPathLabel_ = nullptr;
+    QListWidget* upNextList_ = nullptr;
 
     TrackRecord currentTrack_;
     PlaybackState playState_ = PlaybackState::Stopped;
     bool bitPerfect_ = false;
     StreamFormat outFmt_{};
     bool hwVolume_ = false;
-    bool lyricsOpen_ = true;
+    double trackBpm_ = 0.0;
+    int trackKey_ = -1;
 };
 
 } // namespace harmonious::ui

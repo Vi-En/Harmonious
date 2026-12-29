@@ -82,11 +82,11 @@ bool installDesktopIntegration(const QString& exePath) {
 int main(int argc, char* argv[]) {
     // Handle headless CLI flags BEFORE constructing QApplication so terminals without DISPLAY/WAYLAND_DISPLAY work cleanly.
     if (hasFlag(argc, argv, "-v") || hasFlag(argc, argv, "--version")) {
-        std::cout << "Harmonious 4.1.0\n";
+        std::cout << "Harmonious 4.2.0\n";
         return 0;
     }
     if (hasFlag(argc, argv, "-h") || hasFlag(argc, argv, "--help")) {
-        std::cout << "Harmonious 4.1.0 — 100% Offline 64-bit Reference Desktop Music Suite\n\n"
+        std::cout << "Harmonious 4.2.0 — 100% Offline 64-bit Reference Desktop Music Suite\n\n"
                   << "Usage: harmonious [options] [files...]\n\n"
                   << "Options:\n"
                   << "  -h, --help                 Display this help message and exit.\n"
@@ -114,7 +114,7 @@ int main(int argc, char* argv[]) {
 
     QApplication app(argc, argv);
     app.setApplicationName("Harmonious");
-    app.setApplicationVersion("4.1.0");
+    app.setApplicationVersion("4.2.0");
     app.setOrganizationName("Harmonious");
     app.setDesktopFileName("harmonious");
     harmonious::ui::SettingsStore::migrateLegacyDataIfNeeded();

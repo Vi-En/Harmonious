@@ -1896,6 +1896,66 @@ void testStemSeparatorSegmentWindow() {
     std::cout << "  PASS\n";
 }
 
+void testRemixDefaultIndividualSpeeds() {
+    std::cout << "[TEST] RemixDefaultIndividualSpeeds\n";
+    // Default RemixConfig MUST leave autoSync OFF so each track plays at its natural speed & pitch.
+    RemixConfig defCfg;
+    CHECK(!defCfg.autoSync);
+
+    const fs::path tmpDir = "/tmp/harmonious_indiv_speed_test";
+    std::error_code ec;
+    fs::remove_all(tmpDir, ec);
+    fs::create_directories(tmpDir, ec);
+
+    constexpr uint32_t kRate = 44100;
+    constexpr size_t kFrames = kRate / 2; // 0.5 s
+    std::vector<double> toneA(kFrames * 2, 0.0);
+    std::vector<double> toneB(kFrames * 2, 0.0);
+    for (size_t i = 0; i < kFrames; ++i) {
+        const double t = static_cast<double>(i) / kRate;
+        const double sA = 0.35 * std::sin(2.0 * kPi * 440.0 * t);
+        const double sB = 0.35 * std::sin(2.0 * kPi * 554.37 * t);
+        toneA[i * 2] = toneA[i * 2 + 1] = sA;
+        toneB[i * 2] = toneB[i * 2 + 1] = sB;
+    }
+    const std::string pA = (tmpDir / "a_100bpm.flac").string();
+    const std::string pB = (tmpDir / "b_140bpm.flac").string();
+    std::string err;
+    CHECK(StemSeparator::writeFlacStereo24(pA, toneA.data(), kFrames, kRate, &err));
+    CHECK(StemSeparator::writeFlacStereo24(pB, toneB.data(), kFrames, kRate, &err));
+
+    RemixConfig cfg;
+    cfg.masterBpm = 128.0; // Must be ignored when autoSync == false
+    cfg.lanes[0].stemPath = pA;
+    cfg.lanes[0].sourceBpm = 100.0;
+    cfg.lanes[1].stemPath = pB;
+    cfg.lanes[1].sourceBpm = 140.0;
+    CHECK(!cfg.autoSync);
+    CHECK(std::abs(cfg.lanes[0].manualTempoRatio - 1.0) < 1e-9);
+    CHECK(std::abs(cfg.lanes[1].manualTempoRatio - 1.0) < 1e-9);
+
+    RemixEngine eng;
+    CHECK_MSG(eng.configure(cfg, &err), err);
+    // Duration must remain ~0.5 s (NOT stretched to 128 BPM -> 0.39s or 0.55s!)
+    CHECK_MSG(std::abs(eng.durationSeconds() - 0.5) < 0.04,
+              "dur=" + std::to_string(eng.durationSeconds()));
+
+    std::vector<double> mix(1024 * 2, 0.0);
+    CHECK(eng.readMixedFrames(mix.data(), 1024) == 1024);
+
+    fs::remove_all(tmpDir, ec);
+    std::cout << "  PASS\n";
+}
+
+void testStemSeparatorGpuDiagnostics() {
+    std::cout << "[TEST] StemSeparatorGpuDiagnostics\n";
+    CHECK(!StemSeparator::moduleHasCudaEp("/nonexistent/harmonious_remix_module"));
+    // Verify lastGpuFallbackReason() is callable and returns a valid std::string without crashing.
+    const std::string reason = StemSeparator::lastGpuFallbackReason();
+    CHECK(reason.size() < 4096);
+    std::cout << "  PASS\n";
+}
+
 int main() {
     std::cout << "=== Harmonious Engine Test Suite ===\n";
     testSpscRingBuffer();
@@ -1936,6 +1996,8 @@ int main() {
     testAutoMixTransitionStemAndFallbackModes();
     testAutoMixPlaybackEngineIntegration();
     testStemSeparatorSegmentWindow();
+    testRemixDefaultIndividualSpeeds();
+    testStemSeparatorGpuDiagnostics();
 
     if (g_failed == 0) {
         std::cout << "\nALL TESTS PASSED.\n";

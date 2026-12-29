@@ -3,18 +3,30 @@
 #include "IconEngine.h"
 #include "LyricsWidget.h"
 #include "Motion.h"
+#include "SegmentedSwitchWidget.h"
 #include "Theme.h"
+#include "harmonious/remix/BpmKeyAnalyzer.h"
 
+#include <QClipboard>
+#include <QDesktopServices>
+#include <QFileInfo>
 #include <QFontMetrics>
 #include <QFrame>
+#include <QGuiApplication>
 #include <QHBoxLayout>
+#include <QMenu>
+#include <QMouseEvent>
 #include <QPainter>
 #include <QPainterPath>
+#include <QPushButton>
+#include <QScrollArea>
 #include <QTextLayout>
+#include <QUrl>
 #include <QVBoxLayout>
 
 #include <algorithm>
 #include <cmath>
+#include <functional>
 
 namespace harmonious::ui {
 
@@ -140,9 +152,9 @@ protected:
 
 private:
     double computeSide() const {
-        return std::clamp(std::min(static_cast<double>(width()) - 8.0,
-                                   static_cast<double>(height()) - 20.0),
-                          220.0, 440.0);
+        return std::clamp(std::min(static_cast<double>(width()) - 12.0,
+                                   static_cast<double>(height()) - 12.0),
+                          200.0, 380.0);
     }
 
     static QPixmap scaleSquare(const QPixmap& src, double side, double dpr) {
@@ -237,7 +249,11 @@ public:
     explicit TrackHeroDisplayWidget(QWidget* parent = nullptr) : QWidget(parent) {
         setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
         setFixedHeight(168);
+        setCursor(Qt::PointingHandCursor);
+        setToolTip("Click signal format bar to inspect live 64-bit Signal Path");
     }
+
+    std::function<void()> onSpecClicked;
 
     void setTrack(const TrackRecord& track) {
         const std::string key = track.effectiveKey() + "|" + track.title;
@@ -285,6 +301,14 @@ protected:
         recalcHeight();
     }
 
+    void mousePressEvent(QMouseEvent* e) override {
+        if (e->button() == Qt::LeftButton && onSpecClicked && !track_.path.empty()) {
+            onSpecClicked();
+            return;
+        }
+        QWidget::mousePressEvent(e);
+    }
+
     void paintEvent(QPaintEvent*) override {
         QPainter p(this);
         p.setRenderHint(QPainter::Antialiasing, true);
@@ -318,10 +342,10 @@ protected:
         }
         y += 22.0;
 
-        // 2. Hero Title (28px Bold, up to 2 clean wrapped lines, elided past 2 lines)
+    // 2. Hero Title (24px Bold, up to 2 clean wrapped lines)
         const QString titleText = empty ? QStringLiteral("Nothing Playing")
                                         : QString::fromStdString(track_.displayTitle());
-        QFont titleFont = makeUiFont(28, QFont::Bold);
+        QFont titleFont = makeUiFont(24, QFont::Bold);
         titleFont.setLetterSpacing(QFont::AbsoluteSpacing, -0.4);
         p.setFont(titleFont);
         p.setPen(empty ? pal.textMuted : pal.textPrimary);
@@ -446,7 +470,7 @@ private:
         const bool empty = (track_.path.empty() && track_.title.empty());
         const QString titleText = empty ? QStringLiteral("Nothing Playing")
                                         : QString::fromStdString(track_.displayTitle());
-        const QFont titleFont = makeUiFont(28, QFont::Bold);
+        const QFont titleFont = makeUiFont(24, QFont::Bold);
         const QStringList lines = wrapUpToTwoLines(titleText, titleFont, std::max(160.0, static_cast<double>(width())));
         const int nLines = std::max(1, static_cast<int>(lines.size()));
         const double titleH = nLines * QFontMetricsF(titleFont).lineSpacing();
@@ -487,7 +511,8 @@ NowPlayingWidget::NowPlayingWidget(QWidget* parent)
     auto* hdr = new QWidget();
     hdr->setFixedHeight(52);
     auto* hLay = new QHBoxLayout(hdr);
-    hLay->setContentsMargins(28, 0, 28, 0);
+    hLay->setContentsMargins(24, 0, 24, 0);
+    hLay->setSpacing(10);
     auto* pageTitle = new QLabel("Now Playing");
     pageTitle->setObjectName("viewTitle");
     hLay->addWidget(pageTitle);
@@ -496,15 +521,21 @@ NowPlayingWidget::NowPlayingWidget(QWidget* parent)
     statusLabel_ = new QLabel();
     statusLabel_->setObjectName("subtle");
     hLay->addWidget(statusLabel_);
-    hLay->addSpacing(8);
 
-    lyricsToggleBtn_ = new IconButton(IconId::Lyrics, "Lyrics", IconButton::Style::Tonal);
-    lyricsToggleBtn_->setCheckable(true);
-    lyricsToggleBtn_->setChecked(true);
-    lyricsToggleBtn_->setFixedHeight(28);
-    lyricsToggleBtn_->setIconSizePx(14);
-    connect(lyricsToggleBtn_, &IconButton::toggled, this, &NowPlayingWidget::setLyricsExpanded);
-    hLay->addWidget(lyricsToggleBtn_);
+    rightSwitch_ = new SegmentedSwitchWidget({"Lyrics", "Details"});
+    rightSwitch_->setCompact(true);
+    connect(rightSwitch_, &SegmentedSwitchWidget::currentIndexChanged, this, [this](int idx) {
+        if (rightStack_) rightStack_->setCurrentIndex(idx);
+    });
+    hLay->addWidget(rightSwitch_);
+
+    auto* expBtn = new IconButton(IconId::Expand);
+    expBtn->setFixedSize(28, 28);
+    expBtn->setIconSizePx(14);
+    expBtn->setToolTip("Focus Lyrics Overlay (Ctrl+L)");
+    expBtn->setAccessibleName("Focus Lyrics");
+    connect(expBtn, &IconButton::clicked, this, &NowPlayingWidget::expandLyricsRequested);
+    hLay->addWidget(expBtn);
     root->addWidget(hdr);
 
     auto* topDiv = new QFrame();
@@ -512,147 +543,293 @@ NowPlayingWidget::NowPlayingWidget(QWidget* parent)
     topDiv->setFixedHeight(1);
     root->addWidget(topDiv);
 
-    // Horizontal Studio Stage: Large responsive artwork (left) | Hero track header + actions + synced lyrics (right)
+    // Grounded two-column Studio Stage:
+    // Left (45%): Large Album Art + Track Identity + Signal Path Spec + Productive Action Strip
+    // Right (55%): Full-height matte #rackModule card hosting Lyrics | Details & Up Next
     auto* stage = new QHBoxLayout();
-    stage->setContentsMargins(28, 24, 28, 24);
-    stage->setSpacing(28);
+    stage->setContentsMargins(24, 20, 24, 20);
+    stage->setSpacing(24);
+
+    // Left editorial column
+    auto* leftCol = new QVBoxLayout();
+    leftCol->setContentsMargins(0, 0, 0, 0);
+    leftCol->setSpacing(14);
 
     artWidget_ = new LargeArtworkWidget();
-    stage->addWidget(artWidget_, 46);
-
-    auto* rightWrap = new QWidget();
-    auto* rightCol = new QVBoxLayout(rightWrap);
-    rightCol->setContentsMargins(0, 6, 0, 0);
-    rightCol->setSpacing(0);
-
-    rightCol->addStretch(1);
+    artWidget_->setMinimumSize(210, 210);
+    leftCol->addWidget(artWidget_, 1);
 
     heroWidget_ = new TrackHeroDisplayWidget();
-    rightCol->addWidget(heroWidget_);
-    rightCol->addSpacing(14);
+    heroWidget_->onSpecClicked = [this]() { emit signalPathRequested(); };
+    leftCol->addWidget(heroWidget_);
 
-    // Single crisp action bar: local library actions | online fetchers
+    // Compact productive action bar
     auto* actRow = new QHBoxLayout();
     actRow->setContentsMargins(0, 0, 0, 0);
-    actRow->setSpacing(8);
+    actRow->setSpacing(6);
 
     favBtn_ = new IconButton(IconId::Heart);
     favBtn_->setCheckedIconId(IconId::HeartFilled);
     favBtn_->setCheckable(true);
-    favBtn_->setFixedSize(34, 30);
+    favBtn_->setFixedSize(32, 30);
     favBtn_->setIconSizePx(15);
     favBtn_->setStyleKind(IconButton::Style::Tonal);
     favBtn_->setToolTip("Favorite");
+    favBtn_->setAccessibleName("Favorite Track");
     connect(favBtn_, &IconButton::clicked, this, &NowPlayingWidget::favoriteClicked);
 
     auto* bmBtn = new IconButton(IconId::Bookmark);
-    bmBtn->setFixedSize(34, 30);
+    bmBtn->setFixedSize(32, 30);
     bmBtn->setIconSizePx(15);
     bmBtn->setStyleKind(IconButton::Style::Tonal);
-    bmBtn->setToolTip("Add bookmark");
+    bmBtn->setToolTip("Add bookmark at current timestamp");
+    bmBtn->setAccessibleName("Bookmark Timestamp");
     connect(bmBtn, &IconButton::clicked, this, &NowPlayingWidget::bookmarkClicked);
 
     auto* tagBtn = new IconButton(IconId::Tag, "Tags", IconButton::Style::Tonal);
     tagBtn->setFixedHeight(30);
-    tagBtn->setIconSizePx(14);
+    tagBtn->setIconSizePx(13);
     connect(tagBtn, &IconButton::clicked, this, &NowPlayingWidget::editTagsClicked);
+
+    auto* mashBtn = new QPushButton("Mashup ▾");
+    mashBtn->setFixedHeight(30);
+    mashBtn->setToolTip("Send this track straight into Quick Mashup (Vocals or Instrumental)");
+    connect(mashBtn, &QPushButton::clicked, this, [this, mashBtn]() {
+        if (currentTrack_.path.empty()) return;
+        QMenu m(this);
+        QAction* voc = m.addAction("Load as Vocals (Deck A)");
+        QAction* inst = m.addAction("Load as Instrumental (Deck B)");
+        QAction* chosen = m.exec(mashBtn->mapToGlobal(QPoint(0, mashBtn->height() + 2)));
+        if (chosen == voc) emit openInMashupRequested(currentTrack_, true);
+        else if (chosen == inst) emit openInMashupRequested(currentTrack_, false);
+    });
+
+    auto* fetchBtn = new QPushButton("Fetch ▾");
+    fetchBtn->setFixedHeight(30);
+    fetchBtn->setToolTip("Fetch lyrics, artwork, or metadata online");
+    connect(fetchBtn, &QPushButton::clicked, this, [this, fetchBtn]() {
+        if (currentTrack_.path.empty()) return;
+        QMenu m(this);
+        QAction* lyr = m.addAction("Lyrics (LRCLIB)");
+        QAction* art = m.addAction("Artwork (Cover Art / iTunes)");
+        QAction* meta = m.addAction("Metadata (MusicBrainz)");
+        QAction* chosen = m.exec(fetchBtn->mapToGlobal(QPoint(0, fetchBtn->height() + 2)));
+        if (chosen == lyr) emit fetchLyricsRequested();
+        else if (chosen == art) emit fetchArtworkRequested();
+        else if (chosen == meta) emit fetchMetadataRequested();
+    });
 
     actRow->addWidget(favBtn_);
     actRow->addWidget(bmBtn);
     actRow->addWidget(tagBtn);
-
-    auto* sepV = new QFrame();
-    sepV->setObjectName("hairline");
-    sepV->setFixedSize(1, 18);
-    actRow->addSpacing(4);
-    actRow->addWidget(sepV);
-    actRow->addSpacing(4);
-
-    auto* fLyrBtn = new IconButton(IconId::Globe, "Lyrics", IconButton::Style::Ghost);
-    fLyrBtn->setFixedHeight(28);
-    fLyrBtn->setIconSizePx(13);
-    fLyrBtn->setToolTip("Fetch synced lyrics from LRCLIB");
-    connect(fLyrBtn, &IconButton::clicked, this, &NowPlayingWidget::fetchLyricsRequested);
-
-    auto* fArtBtn = new IconButton(IconId::ImageIcon, "Artwork", IconButton::Style::Ghost);
-    fArtBtn->setFixedHeight(28);
-    fArtBtn->setIconSizePx(13);
-    fArtBtn->setToolTip("Fetch high-res cover art");
-    connect(fArtBtn, &IconButton::clicked, this, &NowPlayingWidget::fetchArtworkRequested);
-
-    auto* fMetaBtn = new IconButton(IconId::Download, "Metadata", IconButton::Style::Ghost);
-    fMetaBtn->setFixedHeight(28);
-    fMetaBtn->setIconSizePx(13);
-    fMetaBtn->setToolTip("Fetch recording tags from MusicBrainz");
-    connect(fMetaBtn, &IconButton::clicked, this, &NowPlayingWidget::fetchMetadataRequested);
-
-    actRow->addWidget(fLyrBtn);
-    actRow->addWidget(fArtBtn);
-    actRow->addWidget(fMetaBtn);
+    actRow->addWidget(mashBtn);
+    actRow->addWidget(fetchBtn);
     actRow->addStretch();
-    rightCol->addLayout(actRow);
+    leftCol->addLayout(actRow);
+    stage->addLayout(leftCol, 45);
 
-    rightCol->addSpacing(16);
-    lyricsDivider_ = new QFrame();
-    lyricsDivider_->setObjectName("hairline");
-    lyricsDivider_->setFixedHeight(1);
-    rightCol->addWidget(lyricsDivider_);
+    // Right studio panel (#rackModule card with Lyrics | Details)
+    auto* rightCard = new QFrame();
+    rightCard->setObjectName("rackModule");
+    auto* rcLay = new QVBoxLayout(rightCard);
+    rcLay->setContentsMargins(18, 16, 18, 16);
+    rcLay->setSpacing(0);
 
-    // Smoothly collapsible synced lyrics pane
-    lyricsContainer_ = new QWidget();
-    auto* lLay = new QVBoxLayout(lyricsContainer_);
-    lLay->setContentsMargins(0, 12, 0, 0);
-    lLay->setSpacing(0);
+    rightStack_ = new QStackedWidget();
+
+    // Page 0: Full-height Lyrics
+    auto* lyrPage = new QWidget();
+    auto* lpLay = new QVBoxLayout(lyrPage);
+    lpLay->setContentsMargins(0, 0, 0, 0);
+    lpLay->setSpacing(10);
     lyricsWidget_ = new LyricsWidget(false);
     connect(lyricsWidget_, &LyricsWidget::seekRequested, this, &NowPlayingWidget::seekRequested);
-    lLay->addWidget(lyricsWidget_, 1);
-    rightCol->addWidget(lyricsContainer_, 4);
+    lpLay->addWidget(lyricsWidget_, 1);
 
-    rightCol->addStretch(1);
-    stage->addWidget(rightWrap, 54);
+    emptyLyricsBar_ = new QWidget();
+    auto* elbLay = new QHBoxLayout(emptyLyricsBar_);
+    elbLay->setContentsMargins(0, 0, 0, 0);
+    auto* fLyrInline = new QPushButton("Fetch Synced Lyrics Online");
+    fLyrInline->setFixedHeight(28);
+    connect(fLyrInline, &QPushButton::clicked, this, &NowPlayingWidget::fetchLyricsRequested);
+    elbLay->addWidget(fLyrInline);
+    elbLay->addStretch();
+    emptyLyricsBar_->hide();
+    lpLay->addWidget(emptyLyricsBar_);
+    rightStack_->addWidget(lyrPage);
+
+    // Page 1: Details & Up Next
+    auto* detScroll = new QScrollArea();
+    detScroll->setWidgetResizable(true);
+    detScroll->setFrameShape(QFrame::NoFrame);
+    SmoothScrollFilter::attach(detScroll);
+    auto* detPage = new QWidget();
+    auto* dpLay = new QVBoxLayout(detPage);
+    dpLay->setContentsMargins(0, 0, 0, 0);
+    dpLay->setSpacing(14);
+
+    auto addDetSection = [&](const QString& hdrText, QLabel** outBody) {
+        auto* col = new QVBoxLayout();
+        col->setSpacing(4);
+        auto* h = new QLabel(hdrText);
+        h->setObjectName("sectionLabel");
+        auto* body = new QLabel("—");
+        body->setObjectName("mono");
+        body->setWordWrap(true);
+        body->setTextInteractionFlags(Qt::TextSelectableByMouse);
+        col->addWidget(h);
+        col->addWidget(body);
+        dpLay->addLayout(col);
+        *outBody = body;
+    };
+
+    addDetSection("STREAM & FORMAT", &specFormatLabel_);
+    auto* d1 = new QFrame(); d1->setObjectName("hairline"); d1->setFixedHeight(1); dpLay->addWidget(d1);
+    addDetSection("LOUDNESS & DYNAMIC RANGE", &specLoudnessLabel_);
+    auto* d2 = new QFrame(); d2->setObjectName("hairline"); d2->setFixedHeight(1); dpLay->addWidget(d2);
+    addDetSection("TEMPO & HARMONIC KEY", &specAnalysisLabel_);
+    auto* d3 = new QFrame(); d3->setObjectName("hairline"); d3->setFixedHeight(1); dpLay->addWidget(d3);
+
+    addDetSection("FILE LOCATION", &specPathLabel_);
+    auto* fileBtnRow = new QHBoxLayout();
+    fileBtnRow->setSpacing(8);
+    auto* openDirBtn = new QPushButton("Open Folder");
+    openDirBtn->setFixedHeight(26);
+    connect(openDirBtn, &QPushButton::clicked, this, [this]() {
+        if (currentTrack_.path.empty()) return;
+        const QString dir = QFileInfo(QString::fromStdString(currentTrack_.path)).absolutePath();
+        QDesktopServices::openUrl(QUrl::fromLocalFile(dir));
+    });
+    auto* copyBtn = new QPushButton("Copy Path");
+    copyBtn->setFixedHeight(26);
+    connect(copyBtn, &QPushButton::clicked, this, [this]() {
+        if (currentTrack_.path.empty()) return;
+        if (auto* cb = QGuiApplication::clipboard()) {
+            cb->setText(QString::fromStdString(currentTrack_.path));
+            setFetchStatus("Copied path");
+        }
+    });
+    fileBtnRow->addWidget(openDirBtn);
+    fileBtnRow->addWidget(copyBtn);
+    fileBtnRow->addStretch();
+    dpLay->addLayout(fileBtnRow);
+
+    auto* d4 = new QFrame(); d4->setObjectName("hairline"); d4->setFixedHeight(1); dpLay->addWidget(d4);
+    auto* unHdr = new QLabel("UP NEXT");
+    unHdr->setObjectName("sectionLabel");
+    dpLay->addWidget(unHdr);
+    upNextList_ = new QListWidget();
+    upNextList_->setMinimumHeight(110);
+    upNextList_->setMaximumHeight(180);
+    SmoothScrollFilter::attach(upNextList_);
+    connect(upNextList_, &QListWidget::itemClicked, this, [this](QListWidgetItem* item) {
+        if (!item) return;
+        bool ok = false;
+        const int idx = item->data(Qt::UserRole).toInt(&ok);
+        if (ok && idx >= 0) emit jumpToQueueIndexRequested(idx);
+    });
+    dpLay->addWidget(upNextList_);
+    dpLay->addStretch();
+
+    detScroll->setWidget(detPage);
+    rightStack_->addWidget(detScroll);
+    rcLay->addWidget(rightStack_, 1);
+    stage->addWidget(rightCard, 55);
+
     root->addLayout(stage, 1);
 }
 
-void NowPlayingWidget::setLyricsExpanded(bool expanded) {
-    lyricsOpen_ = expanded;
-    const double target = expanded ? 1.0 : 0.0;
-    lyricsReveal_.setTarget(target);
-    if (expanded) {
-        lyricsContainer_->show();
-        lyricsDivider_->show();
-    }
-    if (MotionClock::instantMode()) {
-        lyricsReveal_.snap(target);
-        lyricsContainer_->setMaximumHeight(expanded ? 16777215 : 0);
-        lyricsContainer_->setVisible(expanded);
-        lyricsDivider_->setVisible(expanded);
-        return;
-    }
-    if (lyricsAnimSub_ != 0) return;
-    lyricsAnimSub_ = MotionClock::instance().subscribe(this, [this](double dt) {
-        const bool alive = lyricsReveal_.step(dt);
-        const double t = std::clamp(lyricsReveal_.value(), 0.0, 1.0);
-        const int maxH = static_cast<int>(std::round(t * 420.0));
-        lyricsContainer_->setMaximumHeight(std::max(0, maxH));
-        if (!alive) {
-            if (lyricsOpen_) {
-                lyricsContainer_->setMaximumHeight(16777215);
-            } else {
-                lyricsContainer_->hide();
-                lyricsDivider_->hide();
-            }
-            lyricsAnimSub_ = 0;
-        }
-        return alive;
-    });
+void NowPlayingWidget::setRightPanelMode(int mode) {
+    const int idx = std::clamp(mode, 0, 1);
+    if (rightSwitch_) rightSwitch_->setCurrentIndex(idx, false);
+    if (rightStack_) rightStack_->setCurrentIndex(idx);
 }
 
 void NowPlayingWidget::setTrack(const TrackRecord& track, const QPixmap& cover) {
     currentTrack_ = track;
+    trackBpm_ = 0.0;
+    trackKey_ = -1;
     heroWidget_->setTrack(track);
     heroWidget_->setPlaybackMeta(bitPerfect_, outFmt_, hwVolume_);
     artWidget_->setPixmap(cover, true);
     setFavorite(track.favorite);
+    refreshDetailsPanel();
+}
+
+void NowPlayingWidget::setTrackAnalysis(double bpm, int musicalKey) {
+    trackBpm_ = bpm;
+    trackKey_ = musicalKey;
+    refreshDetailsPanel();
+}
+
+void NowPlayingWidget::setUpNext(const std::vector<TrackRecord>& queue, int currentIndex) {
+    if (!upNextList_) return;
+    upNextList_->clear();
+    if (queue.empty() || currentIndex < 0) {
+        auto* hint = new QListWidgetItem("Queue is empty.");
+        hint->setFlags(Qt::NoItemFlags);
+        upNextList_->addItem(hint);
+        return;
+    }
+    int added = 0;
+    for (int i = currentIndex + 1; i < static_cast<int>(queue.size()) && added < 5; ++i, ++added) {
+        const auto& t = queue[i];
+        auto* item = new QListWidgetItem(
+            QString("%1.  %2  —  %3   (%4)")
+                .arg(i + 1)
+                .arg(QString::fromStdString(t.displayTitle()),
+                     QString::fromStdString(t.displayArtist()),
+                     formatTimeSec(t.durationSec)));
+        item->setData(Qt::UserRole, i);
+        upNextList_->addItem(item);
+    }
+    if (added == 0) {
+        auto* hint = new QListWidgetItem("End of queue.");
+        hint->setFlags(Qt::NoItemFlags);
+        upNextList_->addItem(hint);
+    }
+}
+
+void NowPlayingWidget::refreshDetailsPanel() {
+    if (!specFormatLabel_) return;
+    if (currentTrack_.path.empty() && currentTrack_.title.empty()) {
+        specFormatLabel_->setText("—");
+        specLoudnessLabel_->setText("—");
+        specAnalysisLabel_->setText("—");
+        specPathLabel_->setText("—");
+        return;
+    }
+    const double mb = static_cast<double>(currentTrack_.fileSize) / (1024.0 * 1024.0);
+    QString fmt = QString("%1  ·  %2-bit / %3  ·  %4 ch")
+        .arg(QString::fromStdString(currentTrack_.codec).toUpper())
+        .arg(currentTrack_.bitDepth)
+        .arg(QString::fromStdString(formatRateKhz(currentTrack_.sampleRate)))
+        .arg(currentTrack_.channels > 0 ? currentTrack_.channels : 2);
+    if (currentTrack_.bitrateKbps > 0) fmt += QString("  ·  %1 kbps").arg(currentTrack_.bitrateKbps);
+    if (mb > 0.01) fmt += QString("  ·  %1 MB").arg(mb, 0, 'f', 2);
+    specFormatLabel_->setText(fmt);
+
+    QStringList loud;
+    if (std::abs(currentTrack_.integratedLufs) > 0.01) {
+        loud << QString("%1 LUFS").arg(currentTrack_.integratedLufs, 0, 'f', 1);
+    }
+    if (std::abs(currentTrack_.truePeakDbtp) > 0.001) {
+        loud << QString("TP %1 dBTP").arg(currentTrack_.truePeakDbtp, 0, 'f', 1);
+    }
+    if (currentTrack_.dynamicRangeDb > 0.1) {
+        loud << QString("DR%1").arg(static_cast<int>(std::round(currentTrack_.dynamicRangeDb)));
+    }
+    if (currentTrack_.hasRgTrack) {
+        loud << QString("RG %1%2 dB").arg(currentTrack_.rgTrackGainDb >= 0 ? "+" : "").arg(currentTrack_.rgTrackGainDb, 0, 'f', 1);
+    }
+    specLoudnessLabel_->setText(loud.isEmpty() ? "Not analyzed yet (Library → Analyze Loudness)" : loud.join("   ·   "));
+
+    QStringList an;
+    if (trackBpm_ > 10.0) an << QString("%1 BPM").arg(trackBpm_, 0, 'f', 1);
+    if (trackKey_ >= 0) an << QString::fromStdString(BpmKeyAnalyzer::keyName(trackKey_));
+    specAnalysisLabel_->setText(an.isEmpty() ? "Not analyzed yet (Remix → Scan Library BPM / Key)" : an.join("   ·   "));
+
+    specPathLabel_->setText(currentTrack_.path.empty() ? "—" : QString::fromStdString(currentTrack_.path));
 }
 
 void NowPlayingWidget::setArtwork(const QPixmap& cover) {
@@ -675,6 +852,7 @@ void NowPlayingWidget::setPlayingState(PlaybackState state) {
 
 void NowPlayingWidget::setLyrics(const LyricsDocument& doc, const QString& trackTitle) {
     if (lyricsWidget_) lyricsWidget_->setLyrics(doc, trackTitle);
+    if (emptyLyricsBar_) emptyLyricsBar_->setVisible(doc.lines.empty() && !currentTrack_.path.empty());
 }
 
 void NowPlayingWidget::updateLyricPosition(double posSec) {
