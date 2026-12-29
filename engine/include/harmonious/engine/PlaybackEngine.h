@@ -100,6 +100,8 @@ public:
     std::function<void(PlaybackState state)> onStateChanged;
     std::function<void(const std::string& error)> onError;
     std::function<void()> onTrackEnded;
+    std::function<bool(int cardIndex)> onReserveAlsaCard;
+    std::function<void(int cardIndex)> onReleaseAlsaCard;
 
     // For testing: access internal output if NullOutput
     uint64_t totalOutputFrames() const { return totalOutputFrames_.load(std::memory_order_relaxed); }
@@ -107,6 +109,7 @@ public:
 
 private:
     struct TrackSegment {
+        uint64_t segmentId = 0;
         std::string path;
         StreamFormat format;
         TrackReplayGainInfo rg;
@@ -121,6 +124,7 @@ private:
     void outputLoop();
     std::unique_ptr<AudioOutput> createOutput(const std::string& backendName);
     bool reopenOutputForFormat(const StreamFormat& srcFmt, const DspConfig& dspCfg);
+    void populateSignalPathTelemetry(SignalPathSnapshot& snap) const;
     void stopWorkers();
     void notifyState(PlaybackState st);
 
@@ -156,10 +160,14 @@ private:
     // Transport flags
     std::atomic<bool> stopRequested_{false};
     std::atomic<bool> paused_{false};
+    std::atomic<bool> pauseCmdPending_{false};
+    std::atomic<bool> pauseCmdTarget_{false};
     std::atomic<PlaybackState> state_{PlaybackState::Stopped};
-    std::atomic<bool> seekRequested_{false};
+    std::atomic<uint64_t> seekRequestEpoch_{0};
+    std::atomic<uint64_t> seekAckDecodeEpoch_{0};
+    std::atomic<uint64_t> seekAckOutputEpoch_{0};
     std::atomic<double> seekTargetSec_{0.0};
-    std::atomic<bool> needNextFired_{false};
+    std::atomic<uint64_t> needNextFiredForSegId_{0};
     std::atomic<bool> outputReopenRequested_{false};
     std::atomic<bool> decodeEof_{false};
     std::atomic<uint64_t> totalOutputFrames_{0};
@@ -168,6 +176,7 @@ private:
     std::atomic<bool> abActive_{false};
     std::atomic<double> abA_{0.0};
     std::atomic<double> abB_{0.0};
+    std::atomic<uint64_t> abLastTriggerEpoch_{UINT64_MAX};
 
     // Ring buffer between decode thread and DSP/output thread (interleaved double)
     // 524288 doubles = 262144 stereo frames (~5.4s @ 48 kHz)
@@ -176,6 +185,9 @@ private:
     // Segment metadata tracking for sample-accurate gapless transitions
     std::mutex segMutex_;
     std::deque<TrackSegment> segments_;
+    uint64_t nextSegmentId_ = 1;
+    uint64_t activeSegId_ = 0;
+    TrackSegment activeSegMeta_{};
     uint64_t decodeFrameCursor_ = 0;
     uint64_t outputSrcFrameCursor_ = 0;
     uint64_t activeSegStartFrame_ = 0;
@@ -194,6 +206,8 @@ private:
     std::atomic<bool> hwVolumeActive_{false};
     std::atomic<double> latencyMs_{0.0};
     SignalPathSnapshot lastSignalPath_{};
+    ConvolverInfo lastConvolverInfo_{};
+    int reservedCardIndex_ = -1;
 
     std::mutex hwVolMutex_;
     double hwVolDb_ = 0.0;
@@ -203,7 +217,7 @@ private:
     // Engine internals
     std::unique_ptr<AudioOutput> output_;
     DspPipeline dsp_;
-    std::mutex meterMutex_; // protects FFTW consumer vs reconfigure
+    std::mutex dspCfgMutex_; // serializes reconfigure/flush/resetClipIndicators on demand
 
     std::thread decodeThread_;
     std::thread outputThread_;

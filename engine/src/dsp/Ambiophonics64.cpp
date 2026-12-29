@@ -22,10 +22,10 @@ void Ambiophonics64::configure(const AmbiophonicsConfig& config, uint32_t sample
     const double delayUs = std::clamp(config.delayUs, 30.0, 200.0);
     delaySamples_ = std::max(1.0, (delayUs * 1e-6) * static_cast<double>(sampleRate_));
 
-    const size_t bufLen = std::max<size_t>(16, static_cast<size_t>(std::ceil(delaySamples_)) + 8);
-    if (fbBufL_.size() != bufLen) {
-        fbBufL_.assign(bufLen, 0.0);
-        fbBufR_.assign(bufLen, 0.0);
+    const size_t maxCap = std::max<size_t>(16, static_cast<size_t>(std::ceil(200.0e-6 * static_cast<double>(sampleRate_))) + 16);
+    if (fbBufL_.size() < maxCap) {
+        fbBufL_.assign(maxCap, 0.0);
+        fbBufR_.assign(maxCap, 0.0);
         writePos_ = 0;
         lpL_ = lpR_ = 0.0;
     }

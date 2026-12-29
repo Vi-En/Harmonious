@@ -400,6 +400,14 @@ AppSettings SettingsStore::load(const QString& path) {
     s.stemCacheLimitGb = qBound(1, root["stemCacheLimitGb"].toInt(s.stemCacheLimitGb), 32);
     s.useDiscreteGpu = root["useDiscreteGpu"].toBool(false);
     s.remixShifts = qBound(0, root["remixShifts"].toInt(0), 2);
+    s.closeToTray = root["closeToTray"].toBool(false);
+    s.devicePresetMap.clear();
+    if (auto dm = root["devicePresetMap"].toObject(); !dm.isEmpty()) {
+        for (auto it = dm.begin(); it != dm.end(); ++it) {
+            const QString preset = it.value().toString();
+            if (!preset.isEmpty()) s.devicePresetMap.insert(it.key(), preset);
+        }
+    }
     return s;
 }
 
@@ -424,6 +432,12 @@ bool SettingsStore::save(const AppSettings& s, const QString& path) {
     root["stemCacheLimitGb"] = s.stemCacheLimitGb;
     root["useDiscreteGpu"] = s.useDiscreteGpu;
     root["remixShifts"] = qBound(0, s.remixShifts, 2);
+    root["closeToTray"] = s.closeToTray;
+    QJsonObject dm;
+    for (auto it = s.devicePresetMap.constBegin(); it != s.devicePresetMap.constEnd(); ++it) {
+        if (!it.value().isEmpty()) dm[it.key()] = it.value();
+    }
+    root["devicePresetMap"] = dm;
 
     QFile f(path);
     if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) return false;

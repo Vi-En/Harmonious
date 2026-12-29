@@ -11,9 +11,20 @@ constexpr double kDenormal = 1.0e-25;
 }
 
 void Biquad64::setIdentity() {
-    b0_ = 1.0; b1_ = 0.0; b2_ = 0.0;
-    a1_ = 0.0; a2_ = 0.0;
-    active_ = false;
+    tb0_ = 1.0; tb1_ = 0.0; tb2_ = 0.0;
+    ta1_ = 0.0; ta2_ = 0.0;
+    if (!initialized_) {
+        b0_ = tb0_; b1_ = tb1_; b2_ = tb2_;
+        a1_ = ta1_; a2_ = ta2_;
+        active_ = false;
+        initialized_ = true;
+    } else {
+        // Keep active briefly if slewing back to unity from non-unity to avoid clicks
+        if (std::abs(b0_ - 1.0) < 1e-9 && std::abs(b1_) < 1e-9 && std::abs(b2_) < 1e-9
+            && std::abs(a1_) < 1e-9 && std::abs(a2_) < 1e-9) {
+            active_ = false;
+        }
+    }
 }
 
 void Biquad64::setChannels(uint32_t channels) {
@@ -26,6 +37,12 @@ void Biquad64::setChannels(uint32_t channels) {
 void Biquad64::reset() {
     std::fill(z1_.begin(), z1_.end(), 0.0);
     std::fill(z2_.begin(), z2_.end(), 0.0);
+    b0_ = tb0_; b1_ = tb1_; b2_ = tb2_;
+    a1_ = ta1_; a2_ = ta2_;
+    if (std::abs(tb0_ - 1.0) < 1e-9 && std::abs(tb1_) < 1e-9 && std::abs(tb2_) < 1e-9
+        && std::abs(ta1_) < 1e-9 && std::abs(ta2_) < 1e-9) {
+        active_ = false;
+    }
 }
 
 void Biquad64::configure(FilterType type, double freqHz, double gainDb, double q, double sampleRate) {
@@ -133,16 +150,33 @@ void Biquad64::configure(FilterType type, double freqHz, double gainDb, double q
     }
 
     const double invA0 = 1.0 / a0;
-    b0_ = b0 * invA0;
-    b1_ = b1 * invA0;
-    b2_ = b2 * invA0;
-    a1_ = a1 * invA0;
-    a2_ = a2 * invA0;
+    tb0_ = b0 * invA0;
+    tb1_ = b1 * invA0;
+    tb2_ = b2 * invA0;
+    ta1_ = a1 * invA0;
+    ta2_ = a2 * invA0;
+    coeffSlew_ = std::exp(-1.0 / (0.008 * sampleRate)); // ~8 ms click-free slew
+    if (!initialized_) {
+        b0_ = tb0_; b1_ = tb1_; b2_ = tb2_;
+        a1_ = ta1_; a2_ = ta2_;
+        initialized_ = true;
+    }
     active_ = true;
 }
 
 double Biquad64::processSample(double x, uint32_t ch) {
     if (!active_ || ch >= z1_.size()) return x;
+    const double s = coeffSlew_;
+    if (s > 0.0 && (std::abs(b0_ - tb0_) > 1e-9 || std::abs(b1_ - tb1_) > 1e-9
+                    || std::abs(b2_ - tb2_) > 1e-9 || std::abs(a1_ - ta1_) > 1e-9
+                    || std::abs(a2_ - ta2_) > 1e-9)) {
+        const double k = 1.0 - s;
+        b0_ += (tb0_ - b0_) * k;
+        b1_ += (tb1_ - b1_) * k;
+        b2_ += (tb2_ - b2_) * k;
+        a1_ += (ta1_ - a1_) * k;
+        a2_ += (ta2_ - a2_) * k;
+    }
     double z1 = z1_[ch];
     double z2 = z2_[ch];
     const double y = b0_ * x + z1;
@@ -159,24 +193,69 @@ void Biquad64::process(double* interleaved, size_t frames, uint32_t channels) {
     if (!active_ || frames == 0 || channels == 0) return;
     if (z1_.size() != channels) setChannels(channels);
 
-    const double b0 = b0_, b1 = b1_, b2 = b2_;
-    const double a1 = a1_, a2 = a2_;
+    const bool slewing = (coeffSlew_ > 0.0)
+        && (std::abs(b0_ - tb0_) > 1e-9 || std::abs(b1_ - tb1_) > 1e-9
+            || std::abs(b2_ - tb2_) > 1e-9 || std::abs(a1_ - ta1_) > 1e-9
+            || std::abs(a2_ - ta2_) > 1e-9);
 
-    for (uint32_t ch = 0; ch < channels; ++ch) {
-        double z1 = z1_[ch];
-        double z2 = z2_[ch];
-        for (size_t i = 0; i < frames; ++i) {
+    if (!slewing) {
+        b0_ = tb0_; b1_ = tb1_; b2_ = tb2_;
+        a1_ = ta1_; a2_ = ta2_;
+        const double b0 = b0_, b1 = b1_, b2 = b2_;
+        const double a1 = a1_, a2 = a2_;
+        for (uint32_t ch = 0; ch < channels; ++ch) {
+            double z1 = z1_[ch];
+            double z2 = z2_[ch];
+            for (size_t i = 0; i < frames; ++i) {
+                double& s = interleaved[i * channels + ch];
+                const double x = s;
+                const double y = b0 * x + z1;
+                z1 = b1 * x - a1 * y + z2;
+                z2 = b2 * x - a2 * y;
+                s = y;
+            }
+            if (std::abs(z1) < kDenormal) z1 = 0.0;
+            if (std::abs(z2) < kDenormal) z2 = 0.0;
+            z1_[ch] = z1;
+            z2_[ch] = z2;
+        }
+        return;
+    }
+
+    const double k = 1.0 - coeffSlew_;
+    double b0 = b0_, b1 = b1_, b2 = b2_, a1 = a1_, a2 = a2_;
+    for (size_t i = 0; i < frames; ++i) {
+        b0 += (tb0_ - b0) * k;
+        b1 += (tb1_ - b1) * k;
+        b2 += (tb2_ - b2) * k;
+        a1 += (ta1_ - a1) * k;
+        a2 += (ta2_ - a2) * k;
+        for (uint32_t ch = 0; ch < channels; ++ch) {
             double& s = interleaved[i * channels + ch];
             const double x = s;
+            double z1 = z1_[ch];
+            double z2 = z2_[ch];
             const double y = b0 * x + z1;
             z1 = b1 * x - a1 * y + z2;
             z2 = b2 * x - a2 * y;
+            z1_[ch] = z1;
+            z2_[ch] = z2;
             s = y;
         }
-        if (std::abs(z1) < kDenormal) z1 = 0.0;
-        if (std::abs(z2) < kDenormal) z2 = 0.0;
-        z1_[ch] = z1;
-        z2_[ch] = z2;
+    }
+    b0_ = b0; b1_ = b1; b2_ = b2; a1_ = a1; a2_ = a2;
+    if (std::abs(b0_ - tb0_) < 1e-8 && std::abs(b1_ - tb1_) < 1e-8
+        && std::abs(b2_ - tb2_) < 1e-8 && std::abs(a1_ - ta1_) < 1e-8
+        && std::abs(a2_ - ta2_) < 1e-8) {
+        b0_ = tb0_; b1_ = tb1_; b2_ = tb2_; a1_ = ta1_; a2_ = ta2_;
+        if (std::abs(tb0_ - 1.0) < 1e-9 && std::abs(tb1_) < 1e-9 && std::abs(tb2_) < 1e-9
+            && std::abs(ta1_) < 1e-9 && std::abs(ta2_) < 1e-9) {
+            active_ = false;
+        }
+    }
+    for (uint32_t ch = 0; ch < channels; ++ch) {
+        if (std::abs(z1_[ch]) < kDenormal) z1_[ch] = 0.0;
+        if (std::abs(z2_[ch]) < kDenormal) z2_[ch] = 0.0;
     }
 }
 
@@ -185,17 +264,34 @@ void Biquad64::processSingleChannel(double* interleaved, size_t frames,
     if (!active_ || frames == 0 || targetCh >= channels) return;
     if (z1_.size() != channels) setChannels(channels);
 
-    const double b0 = b0_, b1 = b1_, b2 = b2_;
-    const double a1 = a1_, a2 = a2_;
+    const bool slewing = (coeffSlew_ > 0.0)
+        && (std::abs(b0_ - tb0_) > 1e-9 || std::abs(b1_ - tb1_) > 1e-9
+            || std::abs(b2_ - tb2_) > 1e-9 || std::abs(a1_ - ta1_) > 1e-9
+            || std::abs(a2_ - ta2_) > 1e-9);
+    const double k = slewing ? (1.0 - coeffSlew_) : 0.0;
+    double b0 = b0_, b1 = b1_, b2 = b2_, a1 = a1_, a2 = a2_;
     double z1 = z1_[targetCh];
     double z2 = z2_[targetCh];
     for (size_t i = 0; i < frames; ++i) {
+        if (slewing) {
+            b0 += (tb0_ - b0) * k;
+            b1 += (tb1_ - b1) * k;
+            b2 += (tb2_ - b2) * k;
+            a1 += (ta1_ - a1) * k;
+            a2 += (ta2_ - a2) * k;
+        }
         double& s = interleaved[i * channels + targetCh];
         const double x = s;
         const double y = b0 * x + z1;
         z1 = b1 * x - a1 * y + z2;
         z2 = b2 * x - a2 * y;
         s = y;
+    }
+    b0_ = b0; b1_ = b1; b2_ = b2; a1_ = a1; a2_ = a2;
+    if (slewing && std::abs(b0_ - tb0_) < 1e-8 && std::abs(b1_ - tb1_) < 1e-8
+        && std::abs(b2_ - tb2_) < 1e-8 && std::abs(a1_ - ta1_) < 1e-8
+        && std::abs(a2_ - ta2_) < 1e-8) {
+        b0_ = tb0_; b1_ = tb1_; b2_ = tb2_; a1_ = ta1_; a2_ = ta2_;
     }
     if (std::abs(z1) < kDenormal) z1 = 0.0;
     if (std::abs(z2) < kDenormal) z2 = 0.0;
@@ -204,12 +300,13 @@ void Biquad64::processSingleChannel(double* interleaved, size_t frames,
 }
 
 std::complex<double> Biquad64::complexResponse(double freqHz, double sampleRate) const {
-    if (!active_ || sampleRate <= 0.0) return {1.0, 0.0};
+    if (sampleRate <= 0.0) return {1.0, 0.0};
+    if (!active_ && std::abs(tb0_ - 1.0) < 1e-9) return {1.0, 0.0};
     const double w = 2.0 * kPi * freqHz / sampleRate;
     const std::complex<double> z1 = std::polar(1.0, -w);
     const std::complex<double> z2 = std::polar(1.0, -2.0 * w);
-    const std::complex<double> num = b0_ + b1_ * z1 + b2_ * z2;
-    const std::complex<double> den = 1.0 + a1_ * z1 + a2_ * z2;
+    const std::complex<double> num = tb0_ + tb1_ * z1 + tb2_ * z2;
+    const std::complex<double> den = 1.0 + ta1_ * z1 + ta2_ * z2;
     return num / den;
 }
 

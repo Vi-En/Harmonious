@@ -2,10 +2,12 @@
 
 #include <QLabel>
 #include <QLineEdit>
+#include <QList>
 #include <QListWidget>
 #include <QProcess>
 #include <QStackedWidget>
 #include <QTableWidget>
+#include <QTimer>
 #include <QWidget>
 
 #include <vector>
@@ -15,6 +17,7 @@ namespace harmonious::ui {
 class IconButton;
 class ModuleManager;
 class SegmentedSwitchWidget;
+class TactileToggleWidget;
 
 // Full native Soulseek / Nicotine+ browser, transfers (downloads+uploads), wishlists, shares & user browse.
 // Loaded exclusively from the optional GPLv3 Soulseek module (~/.local/share/harmonious/modules/soulseek/).
@@ -83,7 +86,9 @@ private:
     void performSearch();
     void applyFilterAndPopulate();
     void enqueueSelected();
+    void enqueueFolderForHit(const SearchHit& hit);
     void enqueueBrowseSelected();
+    void enqueueBrowseFolder(const QString& folder);
     void openConnectDialog();
     void updateTransferTable(QTableWidget* table, const std::vector<TransferRow>& rows);
     void updateSharesTable();
@@ -93,6 +98,9 @@ private:
     ModuleManager* modules_ = nullptr;
     QProcess* bridge_ = nullptr;
     bool bridgeReady_ = false;
+    QList<QByteArray> pendingCmds_;
+    QTimer* searchDebounceTimer_ = nullptr;
+    bool freeSlotsOnly_ = false;
     bool connected_ = false;
     QString username_;
     QString downloadDir_;
@@ -109,6 +117,7 @@ private:
     // Tab 0: Search
     QLineEdit* searchEdit_ = nullptr;
     SegmentedSwitchWidget* filterSeg_ = nullptr;
+    TactileToggleWidget* freeSlotTog_ = nullptr;
     QTableWidget* resultsTable_ = nullptr;
     QLabel* noticeLabel_ = nullptr;
 

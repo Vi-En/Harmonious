@@ -74,9 +74,11 @@ std::string BpmKeyAnalyzer::keyShortName(int keyIndex) {
 
 int BpmKeyAnalyzer::semitonesBetween(int fromKey, int toKey) {
     if (fromKey < 0 || fromKey >= 24 || toKey < 0 || toKey >= 24) return 0;
-    const int fromPc = fromKey % 12;
-    const int toPc = toKey % 12;
-    int diff = (toPc - fromPc + 12) % 12;
+    // Map Minor keys (12..23) to their relative Major pitch class (+3 semitones) so
+    // relative Camelot pairs (e.g. C Major 8B and A Minor 8A) require 0 semitones shift!
+    const int fromRelMajorPc = (fromKey < 12) ? fromKey : ((fromKey - 12 + 3) % 12);
+    const int toRelMajorPc = (toKey < 12) ? toKey : ((toKey - 12 + 3) % 12);
+    int diff = (toRelMajorPc - fromRelMajorPc + 12) % 12;
     if (diff > 6) diff -= 12;
     return diff;
 }
@@ -240,8 +242,12 @@ TrackAnalysis BpmKeyAnalyzer::analyzeMono(const double* samples, size_t numSampl
         const int minLag = std::max(2, static_cast<int>(std::floor(fps * 60.0 / 180.0)));
         const int maxLag = std::min(static_cast<int>(n / 2), static_cast<int>(std::ceil(fps * 60.0 / 60.0)));
 
+        constexpr int kMinBpm = 60;
+        constexpr int kMaxBpm = 180;
+        std::array<double, kMaxBpm - kMinBpm + 1> bpmScores{};
+        bpmScores.fill(-1.0);
         double bestScore = -1.0;
-        double bestBpm = 120.0;
+        int bestIdx = 60;
         auto sampleFlux = [&](double idx) -> double {
             const size_t i0 = static_cast<size_t>(idx);
             if (i0 + 1 >= n) return 0.0;
@@ -249,7 +255,7 @@ TrackAnalysis BpmKeyAnalyzer::analyzeMono(const double* samples, size_t numSampl
             return onsetFlux[i0] * (1.0 - frac) + onsetFlux[i0 + 1] * frac;
         };
 
-        for (int bpmInt = 60; bpmInt <= 180; ++bpmInt) {
+        for (int bpmInt = kMinBpm; bpmInt <= kMaxBpm; ++bpmInt) {
             const double lagF = fps * 60.0 / static_cast<double>(bpmInt);
             if (lagF < static_cast<double>(minLag) || lagF > static_cast<double>(maxLag)) continue;
             const size_t maxStart = (static_cast<double>(n) > lagF + 2.0)
@@ -257,7 +263,6 @@ TrackAnalysis BpmKeyAnalyzer::analyzeMono(const double* samples, size_t numSampl
             if (maxStart == 0) continue;
 
             double sum = 0.0;
-            // Fractional-lag autocorrelation + 2x beat harmonic reinforcement for sub-BPM accuracy
             for (size_t i = 0; i < maxStart; ++i) {
                 const double f0 = onsetFlux[i];
                 double prod = f0 * sampleFlux(static_cast<double>(i) + lagF);
@@ -269,12 +274,74 @@ TrackAnalysis BpmKeyAnalyzer::analyzeMono(const double* samples, size_t numSampl
             }
             const double prior = 0.75 + 0.25 * std::exp(-0.5 * std::pow(std::log2(bpmInt / 120.0) / 0.55, 2.0));
             const double score = (sum / static_cast<double>(maxStart)) * prior;
+            bpmScores[bpmInt - kMinBpm] = score;
             if (score > bestScore) {
                 bestScore = score;
-                bestBpm = static_cast<double>(bpmInt);
+                bestIdx = bpmInt - kMinBpm;
             }
         }
-        res.bpm = bestBpm;
+
+        // 3-point parabolic refinement for sub-BPM precision (±0.05 BPM)
+        double refinedBpm = static_cast<double>(kMinBpm + bestIdx);
+        if (bestIdx > 0 && bestIdx + 1 < static_cast<int>(bpmScores.size())
+            && bpmScores[bestIdx - 1] >= 0.0 && bpmScores[bestIdx + 1] >= 0.0) {
+            const double y0 = bpmScores[bestIdx - 1];
+            const double y1 = bpmScores[bestIdx];
+            const double y2 = bpmScores[bestIdx + 1];
+            const double denom = (y0 - 2.0 * y1 + y2);
+            if (std::abs(denom) > 1e-12) {
+                const double delta = std::clamp(0.5 * (y0 - y2) / denom, -0.5, 0.5);
+                refinedBpm += delta;
+            }
+        }
+        // Extra fine local search around refinedBpm (±0.4 BPM in 0.05 steps)
+        double fineBestScore = bestScore;
+        double fineBestBpm = refinedBpm;
+        const double searchLo = std::max(60.0, refinedBpm - 0.5);
+        const double searchHi = std::min(180.0, refinedBpm + 0.5);
+        for (double b = searchLo; b <= searchHi; b += 0.05) {
+            const double lagF = fps * 60.0 / b;
+            const size_t maxStart = (static_cast<double>(n) > lagF + 2.0)
+                ? static_cast<size_t>(std::floor(static_cast<double>(n) - lagF - 2.0)) : 0;
+            if (maxStart == 0) continue;
+            double sum = 0.0;
+            for (size_t i = 0; i < maxStart; ++i) {
+                const double f0 = onsetFlux[i];
+                double prod = f0 * sampleFlux(static_cast<double>(i) + lagF);
+                const double pos2 = static_cast<double>(i) + lagF * 2.0;
+                if (pos2 + 1.0 < static_cast<double>(n)) prod += 0.35 * f0 * sampleFlux(pos2);
+                sum += prod;
+            }
+            const double prior = 0.75 + 0.25 * std::exp(-0.5 * std::pow(std::log2(b / 120.0) / 0.55, 2.0));
+            const double score = (sum / static_cast<double>(maxStart)) * prior;
+            if (score > fineBestScore) {
+                fineBestScore = score;
+                fineBestBpm = b;
+            }
+        }
+        res.bpm = fineBestBpm;
+
+        // Detect firstBeatSec (downbeat phase offset in [0, beatPeriodSec)) maximizing onset energy on the grid
+        const double beatPeriodFrames = fps * 60.0 / fineBestBpm;
+        if (beatPeriodFrames >= 2.0) {
+            double bestPhaseEnergy = -1.0;
+            double bestPhaseFrame = 0.0;
+            const double step = 0.5;
+            for (double p = 0.0; p < beatPeriodFrames; p += step) {
+                double energy = 0.0;
+                int hits = 0;
+                for (double pos = p; pos + 1.0 < static_cast<double>(n); pos += beatPeriodFrames) {
+                    energy += sampleFlux(pos);
+                    ++hits;
+                }
+                if (hits > 0) energy /= static_cast<double>(hits);
+                if (energy > bestPhaseEnergy) {
+                    bestPhaseEnergy = energy;
+                    bestPhaseFrame = p;
+                }
+            }
+            res.firstBeatSec = bestPhaseFrame * hopSec;
+        }
     }
 
     return res;

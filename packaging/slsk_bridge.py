@@ -338,6 +338,32 @@ def handle_cmd(cmd_obj):
             emit({"event": "error", "message": f"Download failed: {exc}"})
         return
 
+    if cmd == "download_folder":
+        user = cmd_obj.get("user", "").strip()
+        files = cmd_obj.get("files", []) or []
+        d = cmd_obj.get("download_dir", "")
+        if d:
+            os.makedirs(d, exist_ok=True)
+            config.sections["transfers"]["downloaddir"] = d
+        subfolder = cmd_obj.get("subfolder", "").strip()
+        if subfolder:
+            # Sanitize remote album folder name safely inside downloaddir
+            safe_sub = os.path.basename(subfolder.replace("\\", "/").rstrip("/"))
+            safe_sub = "".join(c for c in safe_sub if c not in '<>:"|?*').strip()
+            target_dir = os.path.join(d or config.sections["transfers"]["downloaddir"], safe_sub) if safe_sub else (d or config.sections["transfers"]["downloaddir"])
+        else:
+            target_dir = d or config.sections["transfers"]["downloaddir"]
+        os.makedirs(target_dir, exist_ok=True)
+        for fi in files:
+            vp = fi.get("virtual_path", "")
+            sz = int(fi.get("size", 0) or 0)
+            if user and vp:
+                try:
+                    core.downloads.enqueue_download(user, vp, path=target_dir, size=sz)
+                except Exception as exc:
+                    emit({"event": "error", "message": f"Folder download failed: {exc}"})
+        return
+
     if cmd == "cancel_download":
         tr = find_download(cmd_obj.get("user", ""), cmd_obj.get("virtual_path", ""))
         if tr is not None:

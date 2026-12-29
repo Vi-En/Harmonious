@@ -28,7 +28,7 @@ specs = [
         "id": "soulseek",
         "file": "harmonious-module-soulseek.tar.gz",
         "name": "Soulseek (Headless Nicotine+)",
-        "version": "1.0.0",
+        "version": "4.0.0",
         "license": "GPL-3.0-or-later",
         "description": "Search, downloads, uploads, shared folders, wishlists, and user browsing via embedded headless pynicotine."
     },
@@ -36,7 +36,7 @@ specs = [
         "id": "remix",
         "file": "harmonious-module-remix.tar.gz",
         "name": "Remix Studio (4-Stem ONNX)",
-        "version": "1.0.0",
+        "version": "4.0.0",
         "license": "MIT",
         "description": "Native ONNX Runtime + htdemucs 4-stem separation (Vocals, Drums, Bass, Other) with lossless FLAC caching."
     }

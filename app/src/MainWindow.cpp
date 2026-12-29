@@ -27,6 +27,8 @@
 #include <QApplication>
 #include <QCloseEvent>
 #include <QComboBox>
+#include <QDBusConnection>
+#include <QDBusMessage>
 #include <QDialog>
 #include <QDir>
 #include <QDragEnterEvent>
@@ -41,6 +43,7 @@
 #include <QInputDialog>
 #include <QLabel>
 #include <QMenu>
+#include <QMessageBox>
 #include <QMimeData>
 #include <QMouseEvent>
 #include <QPainter>
@@ -52,6 +55,7 @@
 #include <QScrollBar>
 #include <QShortcut>
 #include <QSslSocket>
+#include <QStandardPaths>
 #include <QTableWidget>
 #include <QThread>
 #include <QUrl>
@@ -131,10 +135,12 @@ MainWindow::MainWindow(QWidget* parent)
     setWindowFlags(Qt::Window | Qt::FramelessWindowHint | Qt::WindowSystemMenuHint
                    | Qt::WindowMinMaxButtonsHint);
     setAcceptDrops(true);
+    setMouseTracking(true);
     resize(1380, 860);
-    setMinimumSize(1080, 680);
+    setMinimumSize(760, 540);
 
     settings_ = SettingsStore::load();
+    lastActiveDeviceId_ = settings_.outputDevice;
     applyTheme(settings_.themeMode);
     if (!settings_.windowGeometry.isEmpty()) {
         restoreGeometry(settings_.windowGeometry);
@@ -148,12 +154,14 @@ MainWindow::MainWindow(QWidget* parent)
                              settings_.bufferMs);
 
     buildUi();
+    buildMiniPlayerUi();
+    setupTrayIcon();
     setupShortcuts();
     connectEngineCallbacks();
     wireOnlineMetadata();
     restoreSession();
 
-    // Native 8-edge frameless resize across Wayland & X11
+    // Native 8-edge frameless resize & hover cursors across Wayland & X11
     qApp->installEventFilter(this);
 
     // Debounced USB DAC hot-plug watcher (/dev/snd)
@@ -170,52 +178,125 @@ MainWindow::MainWindow(QWidget* parent)
         });
     }
 
+    // Debounced auto-refresh watcher on indexed music folders (1500 ms)
+    libraryWatchDebounce_ = new QTimer(this);
+    libraryWatchDebounce_->setSingleShot(true);
+    libraryWatchDebounce_->setInterval(1500);
+    connect(libraryWatchDebounce_, &QTimer::timeout, this, [this]() {
+        if (!scanning_) refreshLibraryAsync(true);
+    });
+    libraryWatcher_ = new QFileSystemWatcher(this);
+    connect(libraryWatcher_, &QFileSystemWatcher::directoryChanged, this, [this]() {
+        libraryWatchDebounce_->start();
+    });
+    syncLibraryWatcher();
+
     mpris_ = new MprisService(this);
     mpris_->registerOnBus();
-    connect(mpris_, &MprisService::playRequested, this, [this]() { engine_.play(); });
+    connect(mpris_, &MprisService::playRequested, this, [this]() { playPauseOrResume(); });
     connect(mpris_, &MprisService::pauseRequested, this, [this]() { engine_.pause(); });
-    connect(mpris_, &MprisService::playPauseRequested, this, [this]() { engine_.togglePlayPause(); });
+    connect(mpris_, &MprisService::playPauseRequested, this, [this]() { playPauseOrResume(); });
     connect(mpris_, &MprisService::stopRequested, this, [this]() { engine_.stop(); });
     connect(mpris_, &MprisService::nextRequested, this, [this]() { playQueueIndex(computeNextIndex()); });
     connect(mpris_, &MprisService::prevRequested, this, [this]() { playQueueIndex(computePrevIndex()); });
     connect(mpris_, &MprisService::seekRequested, this, [this](double off) {
-        engine_.seek(std::max(0.0, engine_.stateSnapshot().positionSec + off));
+        emitSeekWithMpris(std::max(0.0, engine_.stateSnapshot().positionSec + off));
     });
-    connect(mpris_, &MprisService::setPositionRequested, this, [this](double pos) { engine_.seek(pos); });
-    connect(mpris_, &MprisService::quitRequested, this, &QWidget::close);
+    connect(mpris_, &MprisService::setPositionRequested, this, [this](double pos) {
+        emitSeekWithMpris(pos);
+    });
+    connect(mpris_, &MprisService::volumeSetRequested, this, [this](double volLin) {
+        const double v = std::clamp(volLin, 0.0, 1.0);
+        const bool muted = (v <= 0.0001);
+        const double db = muted ? -60.0 : std::clamp(20.0 * std::log10(v), -60.0, 0.0);
+        settings_.dsp.volumeDb = db;
+        settings_.dsp.mute = muted;
+        if (engine_.isHardwareVolumeActive()) engine_.setHardwareVolume(db, muted);
+        else engine_.setDspConfig(settings_.dsp);
+        transportBar_->setVolumeDb(db, muted);
+    });
+    connect(mpris_, &MprisService::loopStatusSetRequested, this, [this](int mode) {
+        settings_.repeatMode = std::clamp(mode, 0, 2);
+        transportBar_->setRepeatMode(settings_.repeatMode);
+    });
+    connect(mpris_, &MprisService::shuffleSetRequested, this, [this](bool on) {
+        settings_.shuffle = on;
+        transportBar_->setShuffle(on);
+    });
+    connect(mpris_, &MprisService::raiseRequested, this, [this]() {
+        if (isHidden() || isMinimized()) showNormal();
+        raise();
+        activateWindow();
+    });
+    connect(mpris_, &MprisService::quitRequested, this, [this]() {
+        forceQuit_ = true;
+        close();
+    });
 
-    // Fixed 60.0 FPS unified telemetry loop aligned with MotionClock
+    // Display-paced telemetry loop that sleeps completely when idle or minimized (0 idle wakeups/sec)
     sleepClock_.start();
     uiTimer_ = new QTimer(this);
     uiTimer_->setTimerType(Qt::PreciseTimer);
     uiTimer_->setInterval(MotionClock::instance().targetIntervalMs());
     connect(uiTimer_, &QTimer::timeout, this, [this]() {
+        if (isMinimized() || !isVisible()) {
+            uiTimer_->stop();
+            return;
+        }
         const auto snap = engine_.stateSnapshot();
-        const auto meter = engine_.meterSnapshot();
         const double dur = snap.durationSec > 0.0 ? snap.durationSec : currentTrack_.durationSec;
+        const bool isActive = (snap.state == PlaybackState::Playing);
 
         transportBar_->setPlaybackState(snap.state, snap.positionSec, dur,
                                         snap.bitPerfectActive, snap.outputFormat);
-        if (mainStack_->currentWidget() == nowPlayingWidget_) {
-            nowPlayingWidget_->setPlayingState(snap.state);
-            nowPlayingWidget_->setPlaybackMeta(snap.bitPerfectActive, snap.outputFormat,
-                                               engine_.isHardwareVolumeActive());
-            nowPlayingWidget_->updateLyricPosition(snap.positionSec);
+        if (miniMode_ && miniWidget_) {
+            if (miniPlayBtn_) miniPlayBtn_->setIconId(isActive ? IconId::Pause : IconId::Play);
+            if (miniSeekSlider_ && !miniSeeking_ && dur > 0.1) {
+                miniSeekSlider_->setValue(std::clamp(static_cast<int>(std::llround((snap.positionSec / dur) * 1000.0)), 0, 1000));
+            }
         }
-        if (queuePanel_->isVisible() && queuePanel_->width() > 4) {
-            queuePanel_->setMeterSnapshot(meter);
-            queuePanel_->updateLyricPosition(snap.positionSec);
-        }
-        if (focusLyricsOverlay_->isVisible() && focusLyricsWidget_) {
-            focusLyricsWidget_->updatePosition(snap.positionSec);
-        }
-        if (mainStack_->currentWidget() == dspWidget_) {
-            dspWidget_->setSpectrum(meter.spectrumDb);
+        if (isActive) {
+            idleTicks_ = 0;
+            const auto meter = engine_.meterSnapshot();
+            if (mainStack_->currentWidget() == nowPlayingWidget_) {
+                nowPlayingWidget_->setPlayingState(snap.state);
+                nowPlayingWidget_->setPlaybackMeta(snap.bitPerfectActive, snap.outputFormat,
+                                                   engine_.isHardwareVolumeActive());
+                nowPlayingWidget_->updateLyricPosition(snap.positionSec);
+            }
+            if (queuePanel_->isVisible() && queuePanel_->width() > 4) {
+                queuePanel_->setMeterSnapshot(meter);
+                queuePanel_->updateLyricPosition(snap.positionSec);
+            }
+            if (focusLyricsOverlay_->isVisible() && focusLyricsWidget_) {
+                focusLyricsWidget_->updatePosition(snap.positionSec);
+            }
+            if (mainStack_->currentWidget() == dspWidget_) {
+                dspWidget_->setSpectrum(meter.spectrumDb);
+            }
+        } else {
+            if (idleTicks_ == 0) {
+                queuePanel_->decayMetersToSilence();
+                if (mainStack_->currentWidget() == nowPlayingWidget_) {
+                    nowPlayingWidget_->setPlayingState(snap.state);
+                }
+            }
+            ++idleTicks_;
+            // Stop telemetry timer once playback is idle and sleep timer isn't counting down
+            if (idleTicks_ >= 4 && sleepRemainSec_ <= 0 && MotionClock::instance().activeSubscriberCount() == 0) {
+                uiTimer_->stop();
+            }
         }
         if (sleepClock_.elapsed() >= 1000) {
             sleepClock_.restart();
             tickSleepTimer();
-            if (mpris_) mpris_->updatePlaybackState(snap.state, currentTrack_, snap.positionSec);
+            if (mpris_) {
+                const double volLin = settings_.dsp.mute
+                    ? 0.0
+                    : std::clamp(std::pow(10.0, settings_.dsp.volumeDb / 20.0), 0.0, 1.0);
+                mpris_->updatePlaybackState(snap.state, currentTrack_, snap.positionSec,
+                                            mprisArtUrl_, settings_.repeatMode, settings_.shuffle, volLin);
+            }
         }
     });
     uiTimer_->start();
@@ -267,6 +348,7 @@ void MainWindow::buildUi() {
     // === CUSTOM 34px FRAMELESS TITLEBAR (Replaces yellow Wayland W decoration) ===
     titleBar_ = new TitleBarWidget(central);
     titleBar_->updateMaximizeIcon(isMaximized());
+    connect(titleBar_, &TitleBarWidget::miniPlayerRequested, this, &MainWindow::toggleMiniPlayer);
     connect(titleBar_, &TitleBarWidget::minimizeRequested, this, &QWidget::showMinimized);
     connect(titleBar_, &TitleBarWidget::maximizeToggleRequested, this, [this]() {
         if (isMaximized()) showNormal();
@@ -276,7 +358,8 @@ void MainWindow::buildUi() {
     outer->addWidget(titleBar_);
 
     // Full-bleed edge-to-edge architectural body
-    auto* body = new QHBoxLayout();
+    fullBodyWidget_ = new QWidget();
+    auto* body = new QHBoxLayout(fullBodyWidget_);
     body->setContentsMargins(0, 0, 0, 0);
     body->setSpacing(0);
 
@@ -400,6 +483,8 @@ void MainWindow::buildUi() {
     settingsWidget_->setModulesRepo(settings_.modulesRepo);
     settingsWidget_->setStemCacheLimitGb(settings_.stemCacheLimitGb);
     settingsWidget_->setUseDiscreteGpu(settings_.useDiscreteGpu);
+    settingsWidget_->setCloseToTray(settings_.closeToTray);
+    settingsWidget_->setDevicePresetBindings(settings_.devicePresetMap);
 
     onlineService_ = new OnlineMetadataService(this);
 
@@ -431,7 +516,7 @@ void MainWindow::buildUi() {
     flHdr->addWidget(flClose);
     flLay->addLayout(flHdr);
     focusLyricsWidget_ = new LyricsWidget(true);
-    connect(focusLyricsWidget_, &LyricsWidget::seekRequested, this, [this](double sec) { engine_.seek(sec); });
+    connect(focusLyricsWidget_, &LyricsWidget::seekRequested, this, [this](double sec) { emitSeekWithMpris(sec); });
     flLay->addWidget(focusLyricsWidget_, 1);
     focusLyricsOverlay_->hide();
 
@@ -446,12 +531,12 @@ void MainWindow::buildUi() {
     queuePanel_ = new QueuePanelWidget();
     queuePanel_->setFixedWidth(304);
     body->addWidget(queuePanel_);
-    outer->addLayout(body, 1);
+    outer->addWidget(fullBodyWidget_, 1);
 
-    auto* botDiv = new QFrame();
-    botDiv->setObjectName("hairline");
-    botDiv->setFixedHeight(1);
-    outer->addWidget(botDiv);
+    botDivWidget_ = new QFrame();
+    botDivWidget_->setObjectName("hairline");
+    botDivWidget_->setFixedHeight(1);
+    outer->addWidget(botDivWidget_);
 
     // === BOTTOM MASTER TRANSPORT BAR (84px) ===
     transportBar_ = new TransportBarWidget();
@@ -471,7 +556,7 @@ void MainWindow::buildUi() {
     };
 
     // === Wire NowPlayingWidget (Main Player) ===
-    connect(nowPlayingWidget_, &NowPlayingWidget::seekRequested, this, [this](double sec) { engine_.seek(sec); });
+    connect(nowPlayingWidget_, &NowPlayingWidget::seekRequested, this, [this](double sec) { emitSeekWithMpris(sec); });
     connect(nowPlayingWidget_, &NowPlayingWidget::favoriteClicked, this, [this]() {
         if (currentTrack_.id <= 0) return;
         currentTrack_.favorite = !currentTrack_.favorite;
@@ -522,6 +607,21 @@ void MainWindow::buildUi() {
                 queuePanel_->setQueue(queue_, currentQueueIndex_);
             });
     connect(libraryWidget_, &LibraryWidget::editTagsRequested, this, &MainWindow::openTagEditor);
+    connect(libraryWidget_, &LibraryWidget::editTagsBatchRequested, this,
+            [this, showNotice](const std::vector<TrackRecord>& tracks) {
+                std::vector<TrackRecord> updated;
+                if (TagEditorDialog::execBatch(tracks, updated, this)) {
+                    for (const auto& u : updated) {
+                        db_.updateTrackMetadata(u);
+                        if (currentTrack_.effectiveKey() == u.effectiveKey()) {
+                            currentTrack_ = u;
+                            updateNowPlayingUi(u);
+                        }
+                    }
+                    libraryWidget_->refreshAll();
+                    showNotice(QString("Updated tags on %1 track(s)").arg(updated.size()));
+                }
+            });
     connect(libraryWidget_, &LibraryWidget::scanTrackLoudnessRequested, this, &MainWindow::scanSingleTrackLoudness);
     connect(libraryWidget_, &LibraryWidget::deleteTracksRequested, this, &MainWindow::deleteTracksFromLibraryAndDisk);
     connect(libraryWidget_, &LibraryWidget::fetchLyricsRequested, this, [this](const TrackRecord& tr) {
@@ -572,13 +672,16 @@ void MainWindow::buildUi() {
     });
     connect(remixWidget_, &RemixStudioWidget::playRemixRequested, this, [this](std::shared_ptr<RemixEngine> eng) {
         if (!eng) return;
+        activeRemixPlaying_ = true;
         const StreamFormat fmt{eng->sampleRate(), 2, 24, SampleFormat::Float64, "REMIX", 0, false};
         engine_.playCustomSource(
             "remix://session", fmt, eng->durationSeconds(),
             [eng](double* dst, size_t maxFrames) { return eng->readMixedFrames(dst, maxFrames); },
             [eng](double sec) { eng->seekSeconds(sec); });
+        ensureUiTimerRunning();
     });
     connect(remixWidget_, &RemixStudioWidget::stopRemixRequested, this, [this]() {
+        activeRemixPlaying_ = false;
         engine_.stop();
     });
     connect(settingsWidget_, &OutputSettingsWidget::modulesRepoChanged, this, [this](const QString& repo) {
@@ -591,6 +694,10 @@ void MainWindow::buildUi() {
     connect(settingsWidget_, &OutputSettingsWidget::discreteGpuChanged, this, [this](bool on) {
         settings_.useDiscreteGpu = on;
         if (remixWidget_) remixWidget_->setUseDiscreteGpu(on);
+    });
+    connect(settingsWidget_, &OutputSettingsWidget::closeToTrayChanged, this, [this](bool on) {
+        settings_.closeToTray = on;
+        if (trayIcon_) trayIcon_->setVisible(on);
     });
     connect(remixWidget_, &RemixStudioWidget::discreteGpuChanged, this, [this](bool on) {
         settings_.useDiscreteGpu = on;
@@ -630,7 +737,21 @@ void MainWindow::buildUi() {
             });
 
     // === Wire QueuePanelWidget ===
-    connect(queuePanel_, &QueuePanelWidget::seekRequested, this, [this](double sec) { engine_.seek(sec); });
+    connect(queuePanel_, &QueuePanelWidget::seekRequested, this, [this](double sec) { emitSeekWithMpris(sec); });
+    connect(queuePanel_, &QueuePanelWidget::tracksDroppedToQueue, this, [this, showNotice](const QStringList& keys) {
+        int added = 0;
+        for (const QString& k : keys) {
+            TrackRecord rec;
+            if (db_.trackBySegmentKey(k.toStdString(), rec)) {
+                queue_.push_back(std::move(rec));
+                ++added;
+            }
+        }
+        if (added > 0) {
+            queuePanel_->setQueue(queue_, currentQueueIndex_);
+            showNotice(QString("Added %1 track(s) to queue").arg(added));
+        }
+    });
     connect(queuePanel_, &QueuePanelWidget::expandLyricsRequested, this, &MainWindow::toggleFocusLyrics);
     connect(queuePanel_, &QueuePanelWidget::favoriteClicked, this, [this]() {
         if (currentTrack_.id <= 0) return;
@@ -669,6 +790,15 @@ void MainWindow::buildUi() {
                 settings_.outputDevice = devId;
                 settings_.bufferMs = bufMs;
                 engine_.setOutputBackend(backend.toStdString(), devId.toStdString(), bufMs);
+                if (devId != lastActiveDeviceId_) {
+                    lastActiveDeviceId_ = devId;
+                    applyPerDevicePreset(devId);
+                }
+            });
+    connect(settingsWidget_, &OutputSettingsWidget::devicePresetBindingChanged, this,
+            [this](const QString& devId, const QString& presetName) {
+                if (presetName.isEmpty()) settings_.devicePresetMap.remove(devId);
+                else settings_.devicePresetMap.insert(devId, presetName);
             });
     connect(settingsWidget_, &OutputSettingsWidget::crossfadeChanged, this, [this](double sec) {
         settings_.dsp.crossfadeSec = sec;
@@ -726,14 +856,7 @@ void MainWindow::buildUi() {
     connect(queuePanel_, &QueuePanelWidget::clipResetRequested, this, [this]() { engine_.resetClipIndicators(); });
 
     // === Wire TransportBarWidget (with Bit-Perfect Hardware USB DAC Volume routing) ===
-    connect(transportBar_, &TransportBarWidget::playPauseClicked, this, [this]() {
-        if (engine_.stateSnapshot().state == PlaybackState::Stopped && !queue_.empty()) {
-            playQueueIndex(currentQueueIndex_ >= 0 ? currentQueueIndex_ : 0, settings_.lastPositionSec);
-            settings_.lastPositionSec = 0.0;
-        } else {
-            engine_.togglePlayPause();
-        }
-    });
+    connect(transportBar_, &TransportBarWidget::playPauseClicked, this, &MainWindow::playPauseOrResume);
     connect(transportBar_, &TransportBarWidget::prevClicked, this, [this]() { playQueueIndex(computePrevIndex()); });
     connect(transportBar_, &TransportBarWidget::nextClicked, this, [this]() { playQueueIndex(computeNextIndex()); });
     connect(transportBar_, &TransportBarWidget::shuffleToggled, this, [this](bool on) { settings_.shuffle = on; });
@@ -742,7 +865,7 @@ void MainWindow::buildUi() {
         transportBar_->setRepeatMode(settings_.repeatMode);
     });
     connect(transportBar_, &TransportBarWidget::abLoopClicked, this, &MainWindow::cycleAbLoop);
-    connect(transportBar_, &TransportBarWidget::seekRequested, this, [this](double sec) { engine_.seek(sec); });
+    connect(transportBar_, &TransportBarWidget::seekRequested, this, [this](double sec) { emitSeekWithMpris(sec); });
     connect(transportBar_, &TransportBarWidget::volumeDbChanged, this, [this](double db) {
         settings_.dsp.volumeDb = db;
         if (engine_.isHardwareVolumeActive()) {
@@ -761,8 +884,19 @@ void MainWindow::buildUi() {
         transportBar_->setVolumeDb(settings_.dsp.volumeDb, muted);
     });
     connect(transportBar_, &TransportBarWidget::signalPathClicked, this, [this]() {
-        SignalPathDialog dlg(engine_.signalPathSnapshot(), this);
-        dlg.exec();
+        if (signalPathDlg_) {
+            signalPathDlg_->updateSnapshot(engine_.signalPathSnapshot());
+            signalPathDlg_->raise();
+            signalPathDlg_->activateWindow();
+            return;
+        }
+        auto* dlg = new SignalPathDialog(
+            engine_.signalPathSnapshot(),
+            [this]() { return engine_.signalPathSnapshot(); },
+            this);
+        dlg->setAttribute(Qt::WA_DeleteOnClose, true);
+        signalPathDlg_ = dlg;
+        dlg->show();
     });
     connect(transportBar_, &TransportBarWidget::queueToggleClicked, this, &MainWindow::toggleDrawer);
     connect(transportBar_, &TransportBarWidget::coverClicked, this, [this]() {
@@ -1053,27 +1187,54 @@ void MainWindow::deleteTracksFromLibraryAndDisk(const std::vector<TrackRecord>& 
 }
 
 Qt::Edges MainWindow::resizeEdgesForGlobalPos(const QPoint& globalPos) const {
-    if (isMaximized() || isFullScreen()) return Qt::Edges();
+    if (isMaximized() || isFullScreen() || miniMode_) return Qt::Edges();
     const QRect g = frameGeometry();
-    constexpr int m = 6;
+    constexpr int edge = 6;
+    constexpr int corner = 14;
+    const int dl = globalPos.x() - g.left();
+    const int dr = g.right() - globalPos.x();
+    const int dt = globalPos.y() - g.top();
+    const int db = g.bottom() - globalPos.y();
     Qt::Edges edges;
-    if (globalPos.x() - g.left() <= m) edges |= Qt::LeftEdge;
-    if (g.right() - globalPos.x() <= m) edges |= Qt::RightEdge;
-    if (globalPos.y() - g.top() <= m) edges |= Qt::TopEdge;
-    if (g.bottom() - globalPos.y() <= m) edges |= Qt::BottomEdge;
+    if (dl <= corner && dt <= corner) return Qt::LeftEdge | Qt::TopEdge;
+    if (dr <= corner && dt <= corner) return Qt::RightEdge | Qt::TopEdge;
+    if (dl <= corner && db <= corner) return Qt::LeftEdge | Qt::BottomEdge;
+    if (dr <= corner && db <= corner) return Qt::RightEdge | Qt::BottomEdge;
+    if (dl <= edge) edges |= Qt::LeftEdge;
+    if (dr <= edge) edges |= Qt::RightEdge;
+    if (dt <= edge) edges |= Qt::TopEdge;
+    if (db <= edge) edges |= Qt::BottomEdge;
     return edges;
 }
 
 bool MainWindow::eventFilter(QObject* watched, QEvent* event) {
-    if (event->type() == QEvent::MouseButtonPress && !isMaximized()) {
-        auto* w = qobject_cast<QWidget*>(watched);
-        if (w && w->window() == this) {
-            auto* me = static_cast<QMouseEvent*>(event);
-            if (me->button() == Qt::LeftButton) {
+    if (!isMaximized() && !miniMode_) {
+        if (event->type() == QEvent::MouseMove) {
+            auto* w = qobject_cast<QWidget*>(watched);
+            if (w && w->window() == this) {
+                auto* me = static_cast<QMouseEvent*>(event);
                 const Qt::Edges edges = resizeEdgesForGlobalPos(me->globalPosition().toPoint());
-                if (edges != Qt::Edges() && windowHandle()) {
-                    windowHandle()->startSystemResize(edges);
-                    return true;
+                if (edges == (Qt::LeftEdge | Qt::TopEdge) || edges == (Qt::RightEdge | Qt::BottomEdge))
+                    setCursor(Qt::SizeFDiagCursor);
+                else if (edges == (Qt::RightEdge | Qt::TopEdge) || edges == (Qt::LeftEdge | Qt::BottomEdge))
+                    setCursor(Qt::SizeBDiagCursor);
+                else if (edges & (Qt::LeftEdge | Qt::RightEdge))
+                    setCursor(Qt::SizeHorCursor);
+                else if (edges & (Qt::TopEdge | Qt::BottomEdge))
+                    setCursor(Qt::SizeVerCursor);
+                else if (cursor().shape() != Qt::ArrowCursor)
+                    unsetCursor();
+            }
+        } else if (event->type() == QEvent::MouseButtonPress) {
+            auto* w = qobject_cast<QWidget*>(watched);
+            if (w && w->window() == this) {
+                auto* me = static_cast<QMouseEvent*>(event);
+                if (me->button() == Qt::LeftButton) {
+                    const Qt::Edges edges = resizeEdgesForGlobalPos(me->globalPosition().toPoint());
+                    if (edges != Qt::Edges() && windowHandle()) {
+                        windowHandle()->startSystemResize(edges);
+                        return true;
+                    }
                 }
             }
         }
@@ -1081,10 +1242,32 @@ bool MainWindow::eventFilter(QObject* watched, QEvent* event) {
     return QMainWindow::eventFilter(watched, event);
 }
 
+void MainWindow::paintEvent(QPaintEvent* event) {
+    QMainWindow::paintEvent(event);
+    if (!isMaximized() && !isFullScreen()) {
+        QPainter p(this);
+        p.setPen(QPen(themePalette().hairlineStrong, 1.0));
+        p.setBrush(Qt::NoBrush);
+        p.drawRect(rect().adjusted(0, 0, -1, -1));
+    }
+}
+
+void MainWindow::showEvent(QShowEvent* event) {
+    QMainWindow::showEvent(event);
+    ensureUiTimerRunning();
+}
+
+void MainWindow::hideEvent(QHideEvent* event) {
+    if (uiTimer_ && uiTimer_->isActive()) uiTimer_->stop();
+    QMainWindow::hideEvent(event);
+}
+
 void MainWindow::changeEvent(QEvent* event) {
     QMainWindow::changeEvent(event);
-    if (event->type() == QEvent::WindowStateChange && titleBar_) {
-        titleBar_->updateMaximizeIcon(isMaximized());
+    if (event->type() == QEvent::WindowStateChange) {
+        if (titleBar_) titleBar_->updateMaximizeIcon(isMaximized());
+        if (isMinimized() && uiTimer_) uiTimer_->stop();
+        else if (!isMinimized()) ensureUiTimerRunning();
     }
 }
 
@@ -1092,6 +1275,173 @@ void MainWindow::resizeEvent(QResizeEvent* event) {
     QMainWindow::resizeEvent(event);
     if (navIndicator_ && sidebar_) navIndicator_->resize(3, sidebar_->height());
     if (focusLyricsOverlay_ && centerWrap_) focusLyricsOverlay_->setGeometry(centerWrap_->rect());
+    // Auto-collapse right inspector below 1020 px so half-1080p (960 px) tiling fits cleanly
+    if (!miniMode_ && queuePanel_ && rightDivider_) {
+        if (width() < 1020 && drawerOpen_ && !autoCollapsedDrawer_) {
+            autoCollapsedDrawer_ = true;
+            queuePanel_->hide();
+            rightDivider_->hide();
+        } else if (width() >= 1020 && autoCollapsedDrawer_) {
+            autoCollapsedDrawer_ = false;
+            if (drawerOpen_) {
+                queuePanel_->setFixedWidth(304);
+                queuePanel_->show();
+                rightDivider_->show();
+            }
+        }
+    }
+}
+
+void MainWindow::ensureUiTimerRunning() {
+    idleTicks_ = 0;
+    if (uiTimer_ && !uiTimer_->isActive() && isVisible() && !isMinimized()) {
+        uiTimer_->start();
+    }
+}
+
+void MainWindow::playPauseOrResume() {
+    if (engine_.stateSnapshot().state == PlaybackState::Stopped && !queue_.empty()) {
+        playQueueIndex(currentQueueIndex_ >= 0 ? currentQueueIndex_ : 0, settings_.lastPositionSec);
+        settings_.lastPositionSec = 0.0;
+    } else {
+        engine_.togglePlayPause();
+    }
+    ensureUiTimerRunning();
+}
+
+void MainWindow::applyPerDevicePreset(const QString& deviceId) {
+    const QString presetName = settings_.devicePresetMap.value(deviceId);
+    if (presetName.isEmpty()) return;
+    for (const auto& pr : db_.loadDspPresets()) {
+        if (QString::fromStdString(pr.name) == presetName) {
+            DspConfig cfg;
+            if (SettingsStore::dspFromJsonString(QString::fromStdString(pr.json), cfg)) {
+                cfg.volumeDb = settings_.dsp.volumeDb;
+                cfg.mute = settings_.dsp.mute;
+                settings_.dsp = cfg;
+                engine_.setDspConfig(cfg);
+                if (dspWidget_) dspWidget_->setDspConfig(cfg, currentTrack_.sampleRate > 0 ? currentTrack_.sampleRate : 48000);
+                if (titleBar_) {
+                    titleBar_->setContextTitle("Auto-switched DSP preset: " + presetName);
+                    QTimer::singleShot(3200, this, [this]() {
+                        if (titleBar_) titleBar_->setContextTitle(navContextTitle(activeNav_));
+                    });
+                }
+            }
+            break;
+        }
+    }
+}
+
+void MainWindow::buildMiniPlayerUi() {
+    miniWidget_ = new QWidget();
+    miniWidget_->setObjectName("transportPane");
+    auto* lay = new QHBoxLayout(miniWidget_);
+    lay->setContentsMargins(12, 10, 12, 10);
+    lay->setSpacing(10);
+
+    miniArtLabel_ = new QLabel();
+    miniArtLabel_->setFixedSize(56, 56);
+    miniArtLabel_->setScaledContents(true);
+    lay->addWidget(miniArtLabel_);
+
+    auto* col = new QVBoxLayout();
+    col->setSpacing(3);
+    miniTitleLabel_ = new QLabel("Nothing playing");
+    miniTitleLabel_->setFont(makeUiFont(12, QFont::DemiBold));
+    miniArtistLabel_ = new QLabel("Harmonious");
+    miniArtistLabel_->setObjectName("subtle");
+    miniSeekSlider_ = new QSlider(Qt::Horizontal);
+    miniSeekSlider_->setRange(0, 1000);
+    connect(miniSeekSlider_, &QSlider::sliderPressed, this, [this]() { miniSeeking_ = true; });
+    connect(miniSeekSlider_, &QSlider::sliderReleased, this, [this]() {
+        miniSeeking_ = false;
+        const double dur = engine_.stateSnapshot().durationSec > 0.0
+            ? engine_.stateSnapshot().durationSec : currentTrack_.durationSec;
+        if (dur > 0.1) engine_.seek(dur * (miniSeekSlider_->value() / 1000.0));
+    });
+    col->addWidget(miniTitleLabel_);
+    col->addWidget(miniArtistLabel_);
+    col->addWidget(miniSeekSlider_);
+    lay->addLayout(col, 1);
+
+    auto* prevBtn = new IconButton(IconId::Prev);
+    prevBtn->setFixedSize(26, 26);
+    connect(prevBtn, &IconButton::clicked, this, [this]() { playQueueIndex(computePrevIndex()); });
+    miniPlayBtn_ = new IconButton(IconId::Play);
+    miniPlayBtn_->setFixedSize(30, 30);
+    connect(miniPlayBtn_, &IconButton::clicked, this, &MainWindow::playPauseOrResume);
+    auto* nextBtn = new IconButton(IconId::Next);
+    nextBtn->setFixedSize(26, 26);
+    connect(nextBtn, &IconButton::clicked, this, [this]() { playQueueIndex(computeNextIndex()); });
+    auto* expBtn = new IconButton(IconId::Expand);
+    expBtn->setFixedSize(26, 26);
+    expBtn->setToolTip("Expand Full Window (Ctrl+M)");
+    connect(expBtn, &IconButton::clicked, this, &MainWindow::toggleMiniPlayer);
+    lay->addWidget(prevBtn);
+    lay->addWidget(miniPlayBtn_);
+    lay->addWidget(nextBtn);
+    lay->addWidget(expBtn);
+
+    if (auto* outer = qobject_cast<QVBoxLayout*>(centralWidget()->layout())) {
+        outer->addWidget(miniWidget_);
+    }
+    miniWidget_->hide();
+}
+
+void MainWindow::toggleMiniPlayer() {
+    miniMode_ = !miniMode_;
+    if (miniMode_) {
+        preMiniGeometry_ = saveGeometry();
+        fullBodyWidget_->hide();
+        botDivWidget_->hide();
+        transportBar_->hide();
+        miniWidget_->show();
+        setMinimumSize(360, 112);
+        resize(380, 116);
+        setMaximumHeight(132);
+        setWindowFlag(Qt::WindowStaysOnTopHint, true);
+        show();
+    } else {
+        setWindowFlag(Qt::WindowStaysOnTopHint, false);
+        setMaximumHeight(QWIDGETSIZE_MAX);
+        setMinimumSize(760, 540);
+        miniWidget_->hide();
+        fullBodyWidget_->show();
+        botDivWidget_->show();
+        transportBar_->show();
+        if (!preMiniGeometry_.isEmpty()) restoreGeometry(preMiniGeometry_);
+        show();
+    }
+}
+
+void MainWindow::setupTrayIcon() {
+    if (!QSystemTrayIcon::isSystemTrayAvailable()) return;
+    trayIcon_ = new QSystemTrayIcon(qApp->windowIcon(), this);
+    trayIcon_->setToolTip("Harmonious");
+    auto* menu = new QMenu(this);
+    auto* showAct = menu->addAction("Show Harmonious");
+    connect(showAct, &QAction::triggered, this, [this]() {
+        showNormal(); raise(); activateWindow();
+    });
+    auto* ppAct = menu->addAction("Play / Pause");
+    connect(ppAct, &QAction::triggered, this, &MainWindow::playPauseOrResume);
+    auto* nextAct = menu->addAction("Next Track");
+    connect(nextAct, &QAction::triggered, this, [this]() { playQueueIndex(computeNextIndex()); });
+    menu->addSeparator();
+    auto* quitAct = menu->addAction("Quit");
+    connect(quitAct, &QAction::triggered, this, [this]() {
+        forceQuit_ = true;
+        close();
+    });
+    trayIcon_->setContextMenu(menu);
+    connect(trayIcon_, &QSystemTrayIcon::activated, this, [this](QSystemTrayIcon::ActivationReason r) {
+        if (r == QSystemTrayIcon::Trigger || r == QSystemTrayIcon::DoubleClick) {
+            if (isVisible() && !isMinimized()) hide();
+            else { showNormal(); raise(); activateWindow(); }
+        }
+    });
+    if (settings_.closeToTray) trayIcon_->show();
 }
 
 void MainWindow::toggleDrawer() {
@@ -1211,9 +1561,11 @@ void MainWindow::tickSleepTimer() {
 
 void MainWindow::setupShortcuts() {
     connect(new QShortcut(QKeySequence(Qt::Key_Space), this), &QShortcut::activated,
-            this, [this]() { engine_.togglePlayPause(); });
+            this, &MainWindow::playPauseOrResume);
     connect(new QShortcut(QKeySequence("Shift+Space"), this), &QShortcut::activated,
             this, [this]() { engine_.stop(); });
+    connect(new QShortcut(QKeySequence("Ctrl+M"), this), &QShortcut::activated,
+            this, &MainWindow::toggleMiniPlayer);
     connect(new QShortcut(QKeySequence("Ctrl+Right"), this), &QShortcut::activated,
             this, [this]() { playQueueIndex(computeNextIndex()); });
     connect(new QShortcut(QKeySequence("Ctrl+Left"), this), &QShortcut::activated,
@@ -1235,7 +1587,18 @@ void MainWindow::setupShortcuts() {
         if (mainStack_->currentWidget() == dspWidget_) dspWidget_->redoEq();
     });
     connect(new QShortcut(QKeySequence("Ctrl+B"), this), &QShortcut::activated, this, [this]() {
-        settings_.dsp.bitPerfectMode = !settings_.dsp.bitPerfectMode;
+        const bool nextBp = !settings_.dsp.bitPerfectMode;
+        if (nextBp && !engine_.isHardwareVolumeActive()
+            && settings_.outputBackend == "ALSA" && settings_.outputDevice.startsWith("hw:")) {
+            const auto btn = QMessageBox::warning(
+                this, "Enable Bit-Perfect Mode?",
+                "The active direct ALSA DAC has no detected hardware mixer control. "
+                "Bit-Perfect bypasses digital volume attenuation and outputs at 0 dBFS.\n\n"
+                "Make sure your amplifier or headphone knob is turned down before continuing.",
+                QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
+            if (btn != QMessageBox::Yes) return;
+        }
+        settings_.dsp.bitPerfectMode = nextBp;
         engine_.setDspConfig(settings_.dsp);
         dspWidget_->setBitPerfectChecked(settings_.dsp.bitPerfectMode);
     });
@@ -1249,6 +1612,36 @@ void MainWindow::setupShortcuts() {
 }
 
 void MainWindow::connectEngineCallbacks() {
+    // Acquire/release org.freedesktop.ReserveDevice1 on session bus so PipeWire/WirePlumber yields USB DACs cleanly.
+    engine_.onReserveAlsaCard = [](int cardIndex) -> bool {
+        const QString service = QString("org.freedesktop.ReserveDevice1.Audio%1").arg(cardIndex);
+        const QString objPath = QString("/org/freedesktop/ReserveDevice1/Audio%1").arg(cardIndex);
+        auto bus = QDBusConnection::sessionBus();
+        if (!bus.isConnected()) return false;
+        if (!bus.registerService(service)) {
+            QDBusMessage msg = QDBusMessage::createMethodCall(
+                service, objPath, "org.freedesktop.ReserveDevice1", "RequestRelease");
+            msg << static_cast<int>(1); // priority
+            const QDBusMessage reply = bus.call(msg, QDBus::Block, 600);
+            if (reply.type() != QDBusMessage::ReplyMessage) return false;
+            return bus.registerService(service);
+        }
+        return true;
+    };
+    engine_.onReleaseAlsaCard = [](int cardIndex) {
+        const QString service = QString("org.freedesktop.ReserveDevice1.Audio%1").arg(cardIndex);
+        QDBusConnection::sessionBus().unregisterService(service);
+    };
+    engine_.onStateChanged = [this](PlaybackState st) {
+        QMetaObject::invokeMethod(this, [this, st]() {
+            if (st == PlaybackState::Playing) {
+                ensureUiTimerRunning();
+            } else if (st == PlaybackState::Stopped && activeRemixPlaying_) {
+                activeRemixPlaying_ = false;
+                if (remixWidget_) remixWidget_->setPlayingState(false);
+            }
+        }, Qt::QueuedConnection);
+    };
     engine_.onNeedNextTrack = [this]() {
         QMetaObject::invokeMethod(this, [this]() {
             if (sleepEndOfTrack_) return;
@@ -1365,8 +1758,13 @@ void MainWindow::playQueueIndex(int index, double initialSeekSec) {
     lastDisplayedKey_ = tr.effectiveKey();
     updateNowPlayingUi(tr);
     queuePanel_->setQueue(queue_, currentQueueIndex_);
+    if (activeRemixPlaying_) {
+        activeRemixPlaying_ = false;
+        if (remixWidget_) remixWidget_->setPlayingState(false);
+    }
     engine_.playFile(tr.path, rg, tr.startSec, tr.endSec);
     if (initialSeekSec > 0.5 && initialSeekSec < tr.durationSec) engine_.seek(initialSeekSec);
+    ensureUiTimerRunning();
     db_.incrementPlayCount(tr.effectiveKey());
 }
 
@@ -1439,6 +1837,9 @@ void MainWindow::updateNowPlayingUi(const TrackRecord& rec) {
     nowPlayingWidget_->setTrack(rec, QPixmap());
     queuePanel_->setNowPlaying(rec, QPixmap());
     transportBar_->setTrackInfo(rec, QPixmap());
+    if (miniTitleLabel_) miniTitleLabel_->setText(QString::fromStdString(rec.displayTitle()));
+    if (miniArtistLabel_) miniArtistLabel_->setText(QString::fromStdString(rec.displayArtist()));
+    if (miniArtLabel_) miniArtLabel_->clear();
     dspWidget_->setDspConfig(settings_.dsp, rec.sampleRate > 0 ? rec.sampleRate : 48000);
     refreshBookmarkMarkers();
     loadWaveformAsync(rec);
@@ -1459,9 +1860,26 @@ void MainWindow::updateNowPlayingUi(const TrackRecord& rec) {
             if (!self || gen != self->metaReqGen_.load()) return;
             QPixmap pm;
             if (!art.empty()) pm.loadFromData(art.bytes.data(), static_cast<uint>(art.bytes.size()));
+            if (!art.empty()) {
+                const QString cacheDir = QStandardPaths::writableLocation(QStandardPaths::CacheLocation);
+                QDir().mkpath(cacheDir);
+                const QString ext = (art.mimeType.find("png") != std::string::npos) ? ".png" : ".jpg";
+                const QString outPath = cacheDir + "/mpris_cover" + ext;
+                QFile f(outPath);
+                if (f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+                    f.write(reinterpret_cast<const char*>(art.bytes.data()), static_cast<qint64>(art.bytes.size()));
+                    f.close();
+                    self->mprisArtUrl_ = QUrl::fromLocalFile(outPath).toString();
+                }
+            } else {
+                self->mprisArtUrl_.clear();
+            }
             self->nowPlayingWidget_->setArtwork(pm);
             self->queuePanel_->setNowPlaying(rec, pm);
             self->transportBar_->setTrackInfo(rec, pm);
+            if (self->miniArtLabel_ && !pm.isNull()) {
+                self->miniArtLabel_->setPixmap(pm.scaled(56, 56, Qt::KeepAspectRatioByExpanding, Qt::SmoothTransformation));
+            }
             self->nowPlayingWidget_->setLyrics(lyrics, tTitle);
             self->queuePanel_->setLyrics(lyrics, tTitle);
             if (self->focusLyricsWidget_) self->focusLyricsWidget_->setLyrics(lyrics, tTitle);
@@ -1502,6 +1920,7 @@ void MainWindow::startFolderScan(const QString& folder) {
     if (!folder.isEmpty()) {
         db_.addWatchedFolder(folder.toStdString());
         settingsWidget_->refreshFolders();
+        syncLibraryWatcher();
     }
     scanning_ = true;
     libraryWidget_->setRefreshing(true);
@@ -1636,6 +2055,24 @@ void MainWindow::scanSingleTrackLoudness(const TrackRecord& track) {
     }).detach();
 }
 
+void MainWindow::syncLibraryWatcher() {
+    if (!libraryWatcher_) return;
+    const QStringList cur = libraryWatcher_->directories();
+    if (!cur.isEmpty()) libraryWatcher_->removePaths(cur);
+    QStringList want;
+    for (const auto& f : db_.watchedFolders()) {
+        const QString qp = QString::fromStdString(f);
+        if (QDir(qp).exists()) want << qp;
+    }
+    if (!want.isEmpty()) libraryWatcher_->addPaths(want);
+}
+
+void MainWindow::emitSeekWithMpris(double sec) {
+    engine_.seek(sec);
+    if (mpris_) mpris_->emitSeeked(sec);
+    ensureUiTimerRunning();
+}
+
 void MainWindow::openTagEditor(const TrackRecord& track) {
     TagEditorDialog dlg(track, this);
     connect(&dlg, &TagEditorDialog::fetchMetadataRequested, this, [this, &dlg](const TrackRecord& tr) {
@@ -1658,17 +2095,33 @@ void MainWindow::openTagEditor(const TrackRecord& track) {
 }
 
 void MainWindow::restoreSession() {
-    if (settings_.lastQueueKeys.isEmpty()) return;
+    std::vector<std::string> dbKeys;
+    int dbIdx = -1;
+    double dbPos = 0.0;
     queue_.clear();
-    for (const QString& key : settings_.lastQueueKeys) {
-        TrackRecord rec;
-        if (db_.trackBySegmentKey(key.toStdString(), rec)) queue_.push_back(std::move(rec));
+    if (db_.loadQueueState(dbKeys, dbIdx, dbPos) && !dbKeys.empty()) {
+        for (const auto& k : dbKeys) {
+            TrackRecord rec;
+            if (db_.trackBySegmentKey(k, rec)) queue_.push_back(std::move(rec));
+        }
+        settings_.lastQueueIndex = dbIdx;
+        settings_.lastPositionSec = dbPos;
+    } else if (!settings_.lastQueueKeys.isEmpty()) {
+        for (const QString& key : settings_.lastQueueKeys) {
+            TrackRecord rec;
+            if (db_.trackBySegmentKey(key.toStdString(), rec)) queue_.push_back(std::move(rec));
+        }
     }
     if (!queue_.empty()) {
         currentQueueIndex_ = std::clamp(settings_.lastQueueIndex, 0, static_cast<int>(queue_.size()) - 1);
         currentTrack_ = queue_[currentQueueIndex_];
         queuePanel_->setQueue(queue_, currentQueueIndex_);
         updateNowPlayingUi(currentTrack_);
+        // Display restored playback position on startup without auto-playing
+        transportBar_->setPlaybackState(PlaybackState::Stopped,
+                                        std::max(0.0, settings_.lastPositionSec),
+                                        currentTrack_.durationSec,
+                                        false, StreamFormat{});
     }
 }
 
@@ -1690,17 +2143,25 @@ void MainWindow::dropEvent(QDropEvent* event) {
 }
 
 void MainWindow::saveSettings() {
-    settings_.windowGeometry = saveGeometry();
+    settings_.windowGeometry = miniMode_ ? preMiniGeometry_ : saveGeometry();
+    std::vector<std::string> dbKeys;
+    dbKeys.reserve(queue_.size());
+    for (const auto& t : queue_) dbKeys.push_back(t.effectiveKey());
+    const double curPos = engine_.stateSnapshot().state == PlaybackState::Stopped
+        ? settings_.lastPositionSec : engine_.stateSnapshot().positionSec;
+    db_.saveQueueState(dbKeys, currentQueueIndex_, curPos);
     settings_.lastQueueKeys.clear();
-    for (size_t i = 0; i < queue_.size() && i < 200; ++i) {
-        settings_.lastQueueKeys.append(QString::fromStdString(queue_[i].effectiveKey()));
-    }
     settings_.lastQueueIndex = currentQueueIndex_;
-    settings_.lastPositionSec = engine_.stateSnapshot().positionSec;
+    settings_.lastPositionSec = curPos;
     SettingsStore::save(settings_);
 }
 
 void MainWindow::closeEvent(QCloseEvent* event) {
+    if (!forceQuit_ && settings_.closeToTray && trayIcon_ && trayIcon_->isVisible()) {
+        hide();
+        event->ignore();
+        return;
+    }
     if (soulseekWidget_) soulseekWidget_->shutdownBridge();
     StemSeparator::releaseSessionCache();
     engine_.stop();
@@ -1814,10 +2275,17 @@ bool MainWindow::runSmokeTest(const QString& screenshotDir) {
     ms.rmsDb[0] = -11.5f; ms.rmsDb[1] = -11.1f;
     ms.peakHoldDb[0] = -2.1f; ms.peakHoldDb[1] = -1.9f;
     ms.compGrDb = -2.4f; ms.limiterGrDb = -0.3f;
+    ms.lufsMomentary = -13.4f; ms.lufsShortTerm = -14.1f;
+    ms.lufsIntegrated = -14.6f; ms.lufsRange = 6.8f; ms.truePeakDbtp = -0.8f;
     for (size_t i = 0; i < kSpectrumBins; ++i) {
         ms.spectrumDb[i] = static_cast<float>(-18.0 - (i * 0.48) + 9.0 * std::sin(i * 0.24));
     }
     queuePanel_->setMeterSnapshot(ms);
+    if (miniTitleLabel_) miniTitleLabel_->setText(QString::fromStdString(demo.displayTitle()));
+    if (miniArtistLabel_) miniArtistLabel_->setText(QString::fromStdString(demo.displayArtist()));
+    if (miniArtLabel_) miniArtLabel_->setPixmap(demoCover.scaled(56, 56, Qt::KeepAspectRatioByExpanding, Qt::SmoothTransformation));
+    if (miniPlayBtn_) miniPlayBtn_->setIconId(IconId::Pause);
+    if (miniSeekSlider_) miniSeekSlider_->setValue(371);
 
     if (saveShots) {
         applyTheme(0);
@@ -1831,9 +2299,21 @@ bool MainWindow::runSmokeTest(const QString& screenshotDir) {
         grab().save(screenshotDir + "/03_soulseek_dark.png");
 
         setActiveNav(5); dspWidget_->setActivePage(0);
+        {
+            DspConfig eqShot = settings_.dsp;
+            eqShot.eq.enabled = true;
+            eqShot.eq.preampDb = -4.5;
+            eqShot.eq.bands = {
+                {true, FilterType::LowShelf, 90.0, 4.5, 0.71, EqChannel::Stereo},
+                {true, FilterType::Peaking, 1000.0, -3.0, 1.4, EqChannel::Stereo},
+                {true, FilterType::HighShelf, 10000.0, 3.0, 0.71, EqChannel::Stereo}
+            };
+            dspWidget_->setDspConfig(eqShot, 48000);
+        }
         dspWidget_->setSpectrum(ms.spectrumDb);
         QApplication::processEvents();
         grab().save(screenshotDir + "/04_dsp_eq_dark.png");
+        dspWidget_->setDspConfig(settings_.dsp, 48000);
 
         setActiveNav(6); QApplication::processEvents();
         grab().save(screenshotDir + "/05_remix_dark.png");
@@ -1871,6 +2351,54 @@ bool MainWindow::runSmokeTest(const QString& screenshotDir) {
         grab().save(screenshotDir + "/09_player_light_ceramic.png");
 
         applyTheme(0);
+        // Capture live Signal Path Inspector, LUFS/GRAM scope, and Compact Mini-Player
+        queuePanel_->setScopeDisplayMode(3); // LUFS
+        setActiveNav(0); QApplication::processEvents();
+        grab().save(screenshotDir + "/12_scope_lufs_dark.png");
+        queuePanel_->setScopeDisplayMode(4); // GRAM
+        for (int row = 0; row < 56; ++row) {
+            MeterSnapshot gm = ms;
+            const double ph = row * 0.19;
+            for (size_t i = 0; i < kSpectrumBins; ++i) {
+                gm.spectrumDb[i] = static_cast<float>(-20.0 - (i * 0.55) + 14.0 * std::sin(i * 0.21 + ph)
+                                                      + 6.0 * std::cos(i * 0.09 - ph * 1.3));
+            }
+            queuePanel_->setMeterSnapshot(gm);
+        }
+        QApplication::processEvents();
+        grab().save(screenshotDir + "/12b_scope_gram_dark.png");
+        queuePanel_->setScopeDisplayMode(0);
+        queuePanel_->setMeterSnapshot(ms);
+
+        {
+            SignalPathSnapshot sp = engine_.signalPathSnapshot();
+            sp.bitPerfectActive = false;
+            sp.dacModel = "Fosi Audio DS1";
+            sp.dacChip = "ES9038Q2M";
+            sp.mixerControlName = "PCM";
+            sp.hardwareVolumeActive = true;
+            sp.hardwareVolumeDb = -12.5;
+            sp.latencyMs = 18.4;
+            sp.xruns = 0;
+            sp.output.significantBits = 24;
+            sp.stages = {
+                {"Source File", "flac · 24-bit / 96 kHz · 2ch", SignalQuality::BitPerfect},
+                {"Channel Matrix", "2ch -> 2ch (Direct)", SignalQuality::BitPerfect},
+                {"Parametric EQ", "5 active band(s) (64-bit Float)", SignalQuality::Enhanced64},
+                {"Hardware Volume", "-12.5 dB (Hardware DAC Mixer)", SignalQuality::BitPerfect},
+                {"Audio Output", "ALSA (hw:1,0) · S24_3LE / 96 kHz", SignalQuality::Enhanced64}
+            };
+            SignalPathDialog spDlg(sp, {}, this);
+            spDlg.show();
+            QApplication::processEvents();
+            spDlg.grab().save(screenshotDir + "/10_signal_path_dark.png");
+            spDlg.close();
+        }
+
+        toggleMiniPlayer();
+        QApplication::processEvents();
+        grab().save(screenshotDir + "/11_mini_player_dark.png");
+        toggleMiniPlayer();
     }
 
     // 120-frame live telemetry & spring render benchmark on active EQ + Spectrum + Waveform
@@ -1904,7 +2432,22 @@ bool MainWindow::runSmokeTest(const QString& screenshotDir) {
     std::cout << "FRAME_BENCH avg_ms=" << avgMs << " p95_ms=" << p95Ms
               << " target_fps=" << (1000.0 / MotionClock::instance().targetIntervalMs()) << "\n";
 
-    SignalPathDialog dlg(engine_.signalPathSnapshot(), this);
+    // Verify zero idle subscribers when playback is Stopped and meters have decayed
+    MotionClock::setInstantMode(true);
+    queuePanel_->decayMetersToSilence();
+    std::array<float, kSpectrumBins> quietSpec{};
+    quietSpec.fill(-120.0f);
+    dspWidget_->setSpectrum(quietSpec);
+    QThread::msleep(40);
+    QApplication::processEvents();
+    const size_t idleSubs = MotionClock::instance().activeSubscriberCount();
+    std::cout << "IDLE_CHECK active_subs=" << idleSubs << "\n";
+    if (idleSubs != 0) {
+        std::cerr << "IDLE_CHECK FAIL: expected 0 active MotionClock subscribers at idle\n";
+        return false;
+    }
+
+    SignalPathDialog dlg(engine_.signalPathSnapshot(), {}, this);
     if (dlg.grab().isNull()) return false;
     TagEditorDialog tdlg(TrackRecord{}, this);
     if (tdlg.grab().isNull()) return false;

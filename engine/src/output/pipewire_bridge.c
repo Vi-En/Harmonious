@@ -59,9 +59,17 @@ struct HarmoniousPwHandle {
     _Atomic size_t writePos;
     _Atomic size_t readPos;
     _Atomic int paused;
+    _Atomic int started;
     _Atomic int closed;
     _Atomic int errorFlag;
+    _Atomic uint64_t xrunCount;
 };
+
+size_t harmonious_pw_ring_align_chunk(size_t availBytes, size_t remainBytes, size_t frameBytes) {
+    if (frameBytes == 0) return 0;
+    size_t chunk = availBytes < remainBytes ? availBytes : remainBytes;
+    return (chunk / frameBytes) * frameBytes;
+}
 
 static size_t ring_avail_read(const HarmoniousPwHandle* h) {
     size_t w = atomic_load_explicit(&h->writePos, memory_order_acquire);
@@ -115,9 +123,13 @@ static void on_process(void* userdata) {
                 memcpy(dst + first, h->ring, toRead - first);
             }
             atomic_store_explicit(&h->readPos, r + toRead, memory_order_release);
+            atomic_store_explicit(&h->started, 1, memory_order_relaxed);
         }
         if (toRead < maxBytes) {
             memset(dst + toRead, 0, maxBytes - toRead);
+            if (atomic_load_explicit(&h->started, memory_order_relaxed)) {
+                atomic_fetch_add_explicit(&h->xrunCount, 1, memory_order_relaxed);
+            }
         }
     }
 
@@ -246,6 +258,31 @@ HarmoniousPwHandle* harmonious_pw_open(const char* targetNode,
     } else if (channels == 2) {
         rawInfo.position[0] = SPA_AUDIO_CHANNEL_FL;
         rawInfo.position[1] = SPA_AUDIO_CHANNEL_FR;
+    } else if (channels == 3) {
+        rawInfo.position[0] = SPA_AUDIO_CHANNEL_FL;
+        rawInfo.position[1] = SPA_AUDIO_CHANNEL_FR;
+        rawInfo.position[2] = SPA_AUDIO_CHANNEL_LFE;
+    } else if (channels == 4) {
+        rawInfo.position[0] = SPA_AUDIO_CHANNEL_FL;
+        rawInfo.position[1] = SPA_AUDIO_CHANNEL_FR;
+        rawInfo.position[2] = SPA_AUDIO_CHANNEL_RL;
+        rawInfo.position[3] = SPA_AUDIO_CHANNEL_RR;
+    } else if (channels == 6) {
+        rawInfo.position[0] = SPA_AUDIO_CHANNEL_FL;
+        rawInfo.position[1] = SPA_AUDIO_CHANNEL_FR;
+        rawInfo.position[2] = SPA_AUDIO_CHANNEL_FC;
+        rawInfo.position[3] = SPA_AUDIO_CHANNEL_LFE;
+        rawInfo.position[4] = SPA_AUDIO_CHANNEL_RL;
+        rawInfo.position[5] = SPA_AUDIO_CHANNEL_RR;
+    } else if (channels == 8) {
+        rawInfo.position[0] = SPA_AUDIO_CHANNEL_FL;
+        rawInfo.position[1] = SPA_AUDIO_CHANNEL_FR;
+        rawInfo.position[2] = SPA_AUDIO_CHANNEL_FC;
+        rawInfo.position[3] = SPA_AUDIO_CHANNEL_LFE;
+        rawInfo.position[4] = SPA_AUDIO_CHANNEL_RL;
+        rawInfo.position[5] = SPA_AUDIO_CHANNEL_RR;
+        rawInfo.position[6] = SPA_AUDIO_CHANNEL_SL;
+        rawInfo.position[7] = SPA_AUDIO_CHANNEL_SR;
     }
 
     const struct spa_pod* params[1];
@@ -308,7 +345,8 @@ size_t harmonious_pw_write(HarmoniousPwHandle* h, const void* data, size_t bytes
 
         size_t avail = ring_avail_write(h);
         size_t remain = bytes - writtenTotal;
-        size_t chunk = avail < remain ? avail : remain;
+        /* Always align chunk to exact frameBytes so 24-bit S24_3LE / multi-ch frames never tear! */
+        size_t chunk = harmonious_pw_ring_align_chunk(avail, remain, h->frameBytes);
 
         if (chunk > 0) {
             size_t w = atomic_load_explicit(&h->writePos, memory_order_relaxed);
@@ -340,13 +378,16 @@ void harmonious_pw_pause(HarmoniousPwHandle* h, int paused) {
 void harmonious_pw_flush(HarmoniousPwHandle* h) {
     if (!h) return;
     size_t w = atomic_load_explicit(&h->writePos, memory_order_acquire);
+    w = (h->frameBytes > 0) ? ((w / h->frameBytes) * h->frameBytes) : w;
     atomic_store_explicit(&h->readPos, w, memory_order_release);
 }
 
 void harmonious_pw_drain(HarmoniousPwHandle* h) {
     if (!h) return;
+    int maxWait = (int)((h->bufferMs * 2 + 400) / 4);
+    if (maxWait < 250) maxWait = 250;
     int wait = 0;
-    while (ring_avail_read(h) > 0 && !atomic_load_explicit(&h->closed, memory_order_relaxed) && wait < 250) {
+    while (ring_avail_read(h) > 0 && !atomic_load_explicit(&h->closed, memory_order_relaxed) && wait < maxWait) {
         struct timespec ts = {0, 4000000L};
         nanosleep(&ts, NULL);
         ++wait;
@@ -356,8 +397,21 @@ void harmonious_pw_drain(HarmoniousPwHandle* h) {
 double harmonious_pw_latency_ms(const HarmoniousPwHandle* h) {
     if (!h || h->sampleRate == 0 || h->frameBytes == 0) return 0.0;
     size_t bytes = ring_avail_read(h);
-    double frames = (double)bytes / (double)h->frameBytes;
-    return (frames * 1000.0) / (double)h->sampleRate;
+    double ringMs = ((double)bytes / (double)h->frameBytes) * 1000.0 / (double)h->sampleRate;
+    double graphMs = 0.0;
+    if (h->stream && !atomic_load_explicit(&h->closed, memory_order_relaxed)) {
+        struct pw_time tm;
+        memset(&tm, 0, sizeof(tm));
+        if (pw_stream_get_time_n(h->stream, &tm, sizeof(tm)) == 0 && tm.rate.denom > 0 && tm.delay > 0) {
+            graphMs = ((double)tm.delay * (double)tm.rate.num * 1000.0) / (double)tm.rate.denom;
+        }
+    }
+    return ringMs + graphMs;
+}
+
+uint64_t harmonious_pw_xruns(const HarmoniousPwHandle* h) {
+    if (!h) return 0;
+    return atomic_load_explicit(&h->xrunCount, memory_order_relaxed);
 }
 
 void harmonious_pw_close(HarmoniousPwHandle* h) {
@@ -384,7 +438,23 @@ typedef struct SinkEnumState {
     int maxSinks;
     int count;
     struct pw_thread_loop* loop;
+    int syncSeq;
+    int done;
 } SinkEnumState;
+
+static void on_core_done(void* data, uint32_t id, int seq) {
+    SinkEnumState* st = (SinkEnumState*)data;
+    if (!st) return;
+    if (id == PW_ID_CORE && seq == st->syncSeq) {
+        st->done = 1;
+        pw_thread_loop_signal(st->loop, false);
+    }
+}
+
+static const struct pw_core_events kCoreEvents = {
+    PW_VERSION_CORE_EVENTS,
+    .done = on_core_done,
+};
 
 static void on_registry_global(void* data, uint32_t id, uint32_t perms,
                                const char* type, uint32_t version,
@@ -450,16 +520,24 @@ int harmonious_pw_list_sinks(HarmoniousPwSinkInfo* outSinks, int maxSinks) {
 
     struct pw_registry* reg = pw_core_get_registry(core, PW_VERSION_REGISTRY, 0);
     struct spa_hook listener;
+    struct spa_hook coreListener;
     memset(&listener, 0, sizeof(listener));
+    memset(&coreListener, 0, sizeof(coreListener));
+    pw_core_add_listener(core, &coreListener, &kCoreEvents, &st);
     pw_registry_add_listener(reg, &listener, &kRegistryEvents, &st);
+    st.syncSeq = pw_core_sync(core, PW_ID_CORE, 0);
 
     if (pw_thread_loop_start(loop) == 0) {
-        struct timespec ts = {0, 150000000L}; /* 150 ms discovery window */
-        nanosleep(&ts, NULL);
+        pw_thread_loop_lock(loop);
+        if (!st.done) {
+            pw_thread_loop_timed_wait(loop, 1);
+        }
+        pw_thread_loop_unlock(loop);
     }
 
     pw_thread_loop_lock(loop);
     spa_hook_remove(&listener);
+    spa_hook_remove(&coreListener);
     pw_proxy_destroy((struct pw_proxy*)reg);
     pw_core_disconnect(core);
     pw_thread_loop_unlock(loop);

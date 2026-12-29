@@ -35,6 +35,10 @@ public:
 private:
     double b0_ = 1.0, b1_ = 0.0, b2_ = 0.0;
     double a1_ = 0.0, a2_ = 0.0;
+    double tb0_ = 1.0, tb1_ = 0.0, tb2_ = 0.0;
+    double ta1_ = 0.0, ta2_ = 0.0;
+    double coeffSlew_ = 0.0; // ~8 ms exponential slew; 0.0 = snap immediately
+    bool initialized_ = false;
     bool active_ = false;
     std::vector<double> z1_;
     std::vector<double> z2_;

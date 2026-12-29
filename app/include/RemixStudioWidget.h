@@ -8,6 +8,7 @@
 #include <QProgressBar>
 #include <QPushButton>
 #include <QSlider>
+#include <QTimer>
 #include <QWidget>
 
 #include <array>
@@ -37,6 +38,7 @@ public:
     void refreshLibraryTracks();
     void refreshPresets();
     void refreshModuleStatus();
+    void setPlayingState(bool playing);
 
     static QString remixConfigToJson(const RemixConfig& cfg);
     static bool remixConfigFromJson(const QString& json, RemixConfig& out);
@@ -49,11 +51,16 @@ signals:
     void remixShiftsChanged(int shifts);
     void statusNotice(const QString& text);
 
+protected:
+    bool eventFilter(QObject* obj, QEvent* event) override;
+
 private:
     struct LaneUi {
+        QWidget* card = nullptr;
         QComboBox* trackCombo = nullptr;
         QPushButton* sepBtn = nullptr;
         QLabel* metaLabel = nullptr;
+        QProgressBar* meterBar = nullptr;
         QProgressBar* progBar = nullptr;
         QPushButton* muteBtn = nullptr;
         QPushButton* soloBtn = nullptr;
@@ -91,8 +98,9 @@ private:
     bool updating_ = false;
     bool playing_ = false;
     bool busySeparating_ = false;
-    std::atomic<bool> cancelWork_{false};
+    std::shared_ptr<std::atomic<bool>> cancelWork_ = std::make_shared<std::atomic<bool>>(false);
     std::shared_ptr<std::atomic<bool>> alive_ = std::make_shared<std::atomic<bool>>(true);
+    QTimer* meterTimer_ = nullptr;
 
     QWidget* moduleBanner_ = nullptr;
     QLabel* moduleBannerLabel_ = nullptr;

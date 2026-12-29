@@ -21,6 +21,7 @@ struct StemLaneConfig {
     std::string trackTitle;
     std::string stemPath;     // Cached FLAC stem path (or any local audio file for testing)
     double sourceBpm = 120.0;
+    double sourceFirstBeatSec = 0.0; // Detected downbeat phase offset for beat-1 Auto-Sync
     int sourceKey = -1;       // 0..23 or -1 unknown
     double gainDb = 0.0;      // -60..+12
     double pan = 0.0;         // -1 (L) .. +1 (R)
@@ -38,7 +39,9 @@ struct RemixConfig {
     std::array<StemLaneConfig, kRemixLanes> lanes{};
 };
 
-// Non-destructive 4-lane 64-bit real-time & offline stem mixer with RubberBand BPM/Key Auto-Sync.
+// Non-destructive 4-lane 64-bit real-time & offline stem mixer with RubberBand BPM/Key Auto-Sync,
+// beat-1 downbeat phase alignment, lock-free live lane controls, pre-allocated buffers,
+// tempo-scaled seek/duration, and per-lane peak metering.
 class RemixEngine {
 public:
     RemixEngine();
@@ -50,11 +53,12 @@ public:
     static const char* laneName(int lane);
 
     bool configure(const RemixConfig& cfg, std::string* error = nullptr);
-    void updateParameters(const RemixConfig& cfg); // Lock-safe live gain/pan/mute/solo/tempo/pitch update
+    void updateParameters(const RemixConfig& cfg); // Lock-free live gain/pan/mute/solo/offset updates
     RemixConfig config() const;
 
     uint32_t sampleRate() const { return outRate_; }
     double durationSeconds() const { return maxDurationSec_; }
+    float lanePeakDb(int lane) const;
 
     void seekSeconds(double sec);
     size_t readMixedFrames(double* dstInterleavedStereo, size_t maxFrames);
@@ -67,28 +71,52 @@ public:
                          std::string* error = nullptr);
 
 private:
+    struct LiveLaneAtomics {
+        std::atomic<double> gainDb{0.0};
+        std::atomic<double> pan{0.0};
+        std::atomic<bool> muted{false};
+        std::atomic<bool> solo{false};
+        std::atomic<double> offsetMs{0.0};
+        std::atomic<double> tempoRatio{1.0};
+        std::atomic<double> pitchSemitones{0.0};
+        std::atomic<float> peakDb{-96.0f};
+    };
+
     struct LaneRuntime {
         AudioDecoder decoder;
         SoxrResampler64 resampler;
         TimePitch64 timePitch;
         std::string openedPath;
-        double durationSec = 0.0;
+        double sourceDurationSec = 0.0;
         std::vector<double> staging;
         size_t stagingOff = 0;
-        size_t delayFramesRemaining = 0;
+        std::vector<double> rawBuf;
+        std::vector<double> stereoBuf;
+        std::vector<double> rsOutBuf;
+        int64_t delayFramesRemaining = 0;
+        double appliedOffsetMs = 0.0;
+        double phaseAlignOffsetSec = 0.0;
         double lastTempo = 1.0;
         double lastPitch = 0.0;
     };
 
-    void reconfigureLaneDsp(int idx, const StemLaneConfig& lc);
+    double computeLaneTempo(const StemLaneConfig& lc) const;
+    double computeLanePitch(const StemLaneConfig& lc) const;
+    double computePhaseOffsetSec(int idx) const;
+    void recomputeMaxDurationLocked();
+    void reconfigureLaneDsp(int idx, double tempo, double pitchSt);
     size_t pullLaneFrames(int idx, double* outStereo, size_t maxFrames);
 
     mutable std::mutex mutex_;
     RemixConfig config_;
+    std::array<LiveLaneAtomics, kRemixLanes> live_;
     std::array<LaneRuntime, kRemixLanes> runtimes_;
+    std::vector<double> mixLaneBuf_;
+    std::atomic<bool> dspDirty_{false};
     uint32_t outRate_ = 44100;
     double maxDurationSec_ = 0.0;
     double cursorSec_ = 0.0;
+    double masterPhaseRefSec_ = 0.0;
 };
 
 } // namespace harmonious

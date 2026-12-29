@@ -40,6 +40,7 @@ public:
     void unsubscribe(uint64_t id);
     void nudge();
 
+    size_t activeSubscriberCount() const { return entries_.size(); }
     int targetIntervalMs() const { return intervalMs_; }
 
 private:

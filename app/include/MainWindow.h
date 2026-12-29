@@ -9,7 +9,11 @@
 #include <QElapsedTimer>
 #include <QFileSystemWatcher>
 #include <QFrame>
+#include <QLabel>
 #include <QMainWindow>
+#include <QPointer>
+#include <QSlider>
+#include <QSystemTrayIcon>
 #include <QTimer>
 
 #include <array>
@@ -30,6 +34,7 @@ class OutputSettingsWidget;
 class QueuePanelWidget;
 class RemixStudioWidget;
 class SidebarIndicatorWidget;
+class SignalPathDialog;
 class SoulseekWidget;
 class SoundCalibrationWidget;
 class TitleBarWidget;
@@ -47,6 +52,9 @@ public:
 protected:
     void closeEvent(QCloseEvent* event) override;
     void changeEvent(QEvent* event) override;
+    void paintEvent(QPaintEvent* event) override;
+    void showEvent(QShowEvent* event) override;
+    void hideEvent(QHideEvent* event) override;
     void dragEnterEvent(QDragEnterEvent* event) override;
     void dropEvent(QDropEvent* event) override;
     void resizeEvent(QResizeEvent* event) override;
@@ -54,16 +62,22 @@ protected:
 
 private:
     void buildUi();
+    void buildMiniPlayerUi();
+    void setupTrayIcon();
     void setupShortcuts();
     void connectEngineCallbacks();
     void wireOnlineMetadata();
+    void playPauseOrResume();
+    void applyPerDevicePreset(const QString& deviceId);
     void setActiveNav(int navIndex);
     void applyTheme(int mode);
+    void toggleMiniPlayer();
     void toggleDrawer();
     void toggleFocusLyrics();
     void cycleAbLoop();
     void openSleepTimerMenu();
     void tickSleepTimer();
+    void ensureUiTimerRunning();
     void playQueueIndex(int index, double initialSeekSec = 0.0);
     int computeNextIndex() const;
     int computePrevIndex() const;
@@ -78,6 +92,8 @@ private:
     void scanSingleTrackLoudness(const TrackRecord& track);
     void deleteTracksFromLibraryAndDisk(const std::vector<TrackRecord>& tracks);
     void openTagEditor(const TrackRecord& track);
+    void syncLibraryWatcher();
+    void emitSeekWithMpris(double sec);
     void restoreSession();
     void saveSettings();
     Qt::Edges resizeEdgesForGlobalPos(const QPoint& globalPos) const;
@@ -112,6 +128,24 @@ private:
     QFrame* rightDivider_ = nullptr;
     QueuePanelWidget* queuePanel_ = nullptr;
     bool drawerOpen_ = true;
+    bool autoCollapsedDrawer_ = false;
+    bool miniMode_ = false;
+    bool forceQuit_ = false;
+    QByteArray preMiniGeometry_;
+    QWidget* fullBodyWidget_ = nullptr;
+    QFrame* botDivWidget_ = nullptr;
+    QWidget* miniWidget_ = nullptr;
+    QLabel* miniArtLabel_ = nullptr;
+    QLabel* miniTitleLabel_ = nullptr;
+    QLabel* miniArtistLabel_ = nullptr;
+    IconButton* miniPlayBtn_ = nullptr;
+    QSlider* miniSeekSlider_ = nullptr;
+    bool miniSeeking_ = false;
+    QSystemTrayIcon* trayIcon_ = nullptr;
+    QPointer<SignalPathDialog> signalPathDlg_;
+    QString lastActiveDeviceId_;
+    int idleTicks_ = 0;
+    bool activeRemixPlaying_ = false;
     SpringValue drawerWidth_{304.0, SpringParams::Fluid()};
     uint64_t drawerAnimSub_ = 0;
 
@@ -120,6 +154,9 @@ private:
     QTimer* startupSyncTimer_ = nullptr;
     QFileSystemWatcher* dacWatcher_ = nullptr;
     QTimer* dacDebounceTimer_ = nullptr;
+    QFileSystemWatcher* libraryWatcher_ = nullptr;
+    QTimer* libraryWatchDebounce_ = nullptr;
+    QString mprisArtUrl_;
     QElapsedTimer sleepClock_;
 
     std::vector<TrackRecord> queue_;

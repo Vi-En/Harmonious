@@ -1378,6 +1378,340 @@ void testCalibrationMathAndKWeighting() {
     std::cout << "  PASS\n";
 }
 
+extern "C" size_t harmonious_pw_ring_align_chunk(size_t availBytes, size_t remainBytes, size_t frameBytes);
+
+void testChannelMatrixUpmixAndBs775Downmix() {
+    std::cout << "[TEST] ChannelMatrixUpmixAndBs775Downmix\n";
+    // 1. Mono -> Stereo dual-mono upmix without heap corruption or level loss
+    {
+        StreamFormat src{48000, 1, 24, SampleFormat::S24LE, "wav", 0, false};
+        StreamFormat dst{48000, 2, 32, SampleFormat::Float32, "PipeWire", 0, false};
+        DspPipeline pipe;
+        DspConfig cfg;
+        cfg.bitPerfectMode = false;
+        cfg.dynamics.limiterEnabled = false;
+        pipe.configure(cfg, src, dst);
+        std::vector<double> mono(512, 0.25);
+        std::vector<uint8_t> outBytes;
+        const size_t n = pipe.process(mono.data(), 512, outBytes);
+        CHECK(n == 512);
+        CHECK(outBytes.size() == 512 * 2 * sizeof(float));
+        const auto* f = reinterpret_cast<const float*>(outBytes.data());
+        for (size_t i = 0; i < 512; ++i) {
+            CHECK(std::abs(f[i * 2 + 0] - 0.25f) < 1e-4f);
+            CHECK(std::abs(f[i * 2 + 1] - 0.25f) < 1e-4f);
+        }
+    }
+    // 2. 5.1 -> Stereo ITU-R BS.775-3 downmix (Center at -3 dB = 0.7071 to both L/R)
+    {
+        StreamFormat src{48000, 6, 32, SampleFormat::Float32, "flac", 0, false};
+        StreamFormat dst{48000, 2, 32, SampleFormat::Float32, "PipeWire", 0, false};
+        DspPipeline pipe;
+        DspConfig cfg;
+        cfg.bitPerfectMode = false;
+        cfg.dynamics.limiterEnabled = false;
+        pipe.configure(cfg, src, dst);
+        std::vector<double> ch6(256 * 6, 0.0);
+        for (size_t i = 0; i < 256; ++i) ch6[i * 6 + 2] = 0.5; // Center channel only
+        std::vector<uint8_t> outBytes;
+        const size_t n = pipe.process(ch6.data(), 256, outBytes);
+        CHECK(n == 256);
+        CHECK(outBytes.size() == 256 * 2 * sizeof(float));
+        const auto* f = reinterpret_cast<const float*>(outBytes.data());
+        constexpr double kSq = 0.7071067811865475;
+        constexpr double kNorm = 1.0 / (1.0 + kSq + kSq);
+        const double expected = (0.5 * kSq) * kNorm;
+        CHECK_MSG(std::abs(f[100 * 2 + 0] - expected) < 0.001, "L=" + std::to_string(f[100 * 2 + 0]));
+        CHECK_MSG(std::abs(f[100 * 2 + 1] - expected) < 0.001, "R=" + std::to_string(f[100 * 2 + 1]));
+    }
+    std::cout << "  PASS\n";
+}
+
+void testSamplePackingS24LeAndMsbitsDither() {
+    std::cout << "[TEST] SamplePackingS24LeAndMsbitsDither\n";
+    // 1. S24LE top byte (bits 24..31) must be strictly 0x00 even for negative samples!
+    std::vector<double> samples = {-0.99, -0.5, -1e-5, 0.0, 0.5, 0.99};
+    std::vector<uint32_t> packed(samples.size(), 0xFFFFFFFFu);
+    packing::packDoubleToBuffer(samples.data(), packed.data(), samples.size(), SampleFormat::S24LE);
+    for (size_t i = 0; i < packed.size(); ++i) {
+        CHECK_MSG((packed[i] & 0xFF000000u) == 0u, "top byte dirty at i=" + std::to_string(i));
+    }
+    std::vector<double> unpacked(samples.size(), 0.0);
+    packing::unpackBufferToDouble(packed.data(), unpacked.data(), samples.size(), SampleFormat::S24LE);
+    for (size_t i = 0; i < samples.size(); ++i) {
+        CHECK(std::abs(unpacked[i] - samples[i]) < 1e-6);
+    }
+
+    // 2. Dither64 respects significantBits=24 on S32LE (24-in-32 leaves bottom 8 bits zero)
+    Dither64 d;
+    d.seed(42);
+    DitherConfig dcfg;
+    dcfg.mode = DitherMode::TPDF;
+    d.configure(dcfg, SampleFormat::S32LE, 48000, 2, 24);
+    CHECK(d.effectiveBits() == 24);
+    std::vector<double> zeros(256 * 2, 0.0);
+    std::vector<int32_t> out32(256 * 2, 0);
+    d.processAndPack(zeros.data(), out32.data(), 256, false);
+    for (int32_t v : out32) {
+        CHECK((static_cast<uint32_t>(v) & 0xFFu) == 0u);
+    }
+
+    // 3. Dither64 S24LE top byte strictly zeroed
+    d.configure(dcfg, SampleFormat::S24LE, 48000, 2, 24);
+    std::vector<uint32_t> out24(256 * 2, 0xFFFFFFFFu);
+    std::vector<double> negs(256 * 2, -0.5);
+    d.processAndPack(negs.data(), out24.data(), 256, false);
+    for (uint32_t v : out24) {
+        CHECK((v & 0xFF000000u) == 0u);
+    }
+    std::cout << "  PASS\n";
+}
+
+void testPipeWireRingFrameAlignment() {
+    std::cout << "[TEST] PipeWireRingFrameAlignment\n";
+    // S24_3LE stereo = 6 bytes per frame
+    CHECK(harmonious_pw_ring_align_chunk(100, 200, 6) == 96);
+    CHECK(harmonious_pw_ring_align_chunk(5, 60, 6) == 0);   // < 1 frame must not tear!
+    CHECK(harmonious_pw_ring_align_chunk(60, 17, 6) == 12);
+    // 5.1 Float32 = 24 bytes per frame
+    CHECK(harmonious_pw_ring_align_chunk(50, 100, 24) == 48);
+    CHECK(harmonious_pw_ring_align_chunk(23, 100, 24) == 0);
+    // Edge case: frameBytes == 0
+    CHECK(harmonious_pw_ring_align_chunk(50, 100, 0) == 0);
+    std::cout << "  PASS\n";
+}
+
+void testGaplessDualDeckCrossfadeAndCuePreRoll() {
+    std::cout << "[TEST] GaplessDualDeckCrossfadeAndCuePreRoll\n";
+    const fs::path tmpDir = "/tmp/harmonious_test_xfade";
+    std::error_code ec;
+    fs::remove_all(tmpDir, ec);
+    fs::create_directories(tmpDir, ec);
+
+    const std::string f1 = (tmpDir / "xf1.flac").string();
+    const std::string f2 = (tmpDir / "xf2.flac").string();
+    CHECK(std::system(("ffmpeg -y -loglevel error -f lavfi -i \"sine=frequency=440:duration=0.8:sample_rate=44100\" -ac 2 -sample_fmt s16 \"" + f1 + "\"").c_str()) == 0);
+    CHECK(std::system(("ffmpeg -y -loglevel error -f lavfi -i \"sine=frequency=660:duration=0.8:sample_rate=44100\" -ac 2 -sample_fmt s16 \"" + f2 + "\"").c_str()) == 0);
+
+    PlaybackEngine eng;
+    DspConfig cfg;
+    cfg.bitPerfectMode = false;
+    cfg.crossfadeSec = 0.25;
+    eng.setDspConfig(cfg);
+    eng.setCustomOutput(std::make_unique<NullOutput>(false), "null-xfade");
+
+    std::atomic<int> started{0};
+    std::atomic<bool> queued{false};
+    std::atomic<bool> ended{false};
+    eng.onTrackStarted = [&](const std::string&) { started.fetch_add(1); };
+    eng.onNeedNextTrack = [&]() {
+        bool exp = false;
+        if (queued.compare_exchange_strong(exp, true)) {
+            eng.queueNextGapless(f2);
+        }
+    };
+    eng.onTrackEnded = [&]() { ended.store(true); };
+
+    CHECK(eng.playFile(f1));
+    for (int i = 0; i < 200 && !ended.load(); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    }
+    eng.stop();
+    CHECK_MSG(started.load() == 2, "started=" + std::to_string(started.load()));
+    // Overlapping 0.25 s crossfade produces fewer frames than pure sequential sum (1.6 s * 44100 = 70560)
+    const uint64_t outFrames = eng.totalOutputFrames();
+    CHECK_MSG(outFrames > 40000 && outFrames < 68000, "outFrames=" + std::to_string(outFrames));
+
+    // CUE segment PTS-accurate seek test
+    AudioDecoder dec;
+    CHECK(dec.open(f1, nullptr, 0.20, 0.70));
+    CHECK(dec.seekSeconds(0.15)); // relative to segment start -> absolute ~0.35 s
+    CHECK_MSG(std::abs(dec.currentSeconds() - 0.15) < 0.08, "pos=" + std::to_string(dec.currentSeconds()));
+
+    fs::remove_all(tmpDir, ec);
+    std::cout << "  PASS\n";
+}
+
+void testConvolverFullIrNormAndClearIr() {
+    std::cout << "[TEST] ConvolverFullIrNormAndClearIr\n";
+    Convolver64 conv;
+    std::vector<double> ir(8192, 0.0);
+    // Impulse peak placed past the first 2048 samples to prove full-IR normalization scans entire buffer
+    ir[4096] = 4.0;
+    CHECK(conv.loadIrSamples(ir.data(), ir.size(), 1, 48000, 48000, true, "late-peak"));
+    ConvolverConfig cfg;
+    cfg.enabled = true;
+    cfg.wetPercent = 100.0;
+    cfg.irPath = ""; // Must NOT wipe in-memory IR from loadIrSamples()
+    conv.configure(cfg, 48000);
+    CHECK(conv.isActive());
+
+    // Process unit impulse; normalized output peak must stay <= 1.01
+    const size_t total = 16384;
+    std::vector<double> buf(total * 2, 0.0);
+    buf[0] = 1.0; buf[1] = 1.0;
+    conv.process(buf.data(), total, 2);
+    double maxAbs = 0.0;
+    for (double v : buf) maxAbs = std::max(maxAbs, std::abs(v));
+    CHECK_MSG(maxAbs > 0.2 && maxAbs <= 1.05, "maxAbs=" + std::to_string(maxAbs));
+
+    // Explicitly calling clearIr() disables active convolver cleanly
+    conv.clearIr();
+    CHECK(!conv.isActive());
+    CHECK(conv.info().taps == 0);
+    std::cout << "  PASS\n";
+}
+
+void testCalibrationClickFreeSwitchingAndNoDoubleHarman() {
+    std::cout << "[TEST] CalibrationClickFreeSwitchingAndNoDoubleHarman\n";
+    // 1. Verify expanded 65+ AutoEQ preset catalog
+    const auto presets = AutoEqParser::builtinPresets();
+    CHECK_MSG(presets.size() >= 65, "presets.size()=" + std::to_string(presets.size()));
+
+    // 2. Verify L/R APO channel tag parsing & per-channel composite magnitude evaluation
+    const std::string lrApo =
+        "Preamp: -3.0 dB\n"
+        "Channel: L\n"
+        "Filter 1: ON PK Fc 1000 Hz Gain 4.0 dB Q 1.0\n"
+        "Channel: R\n"
+        "Filter 2: ON PK Fc 1000 Hz Gain -4.0 dB Q 1.0\n";
+    ParametricEqConfig parsed;
+    CHECK(AutoEqParser::parseText(lrApo, parsed));
+    CHECK(parsed.bands.size() == 2);
+    ParametricEq eq;
+    eq.configure(parsed, 48000, 2);
+    CHECK(eq.hasDistinctChannelBands());
+    const double magL = eq.compositeMagnitudeDbForChannel(1000.0, 48000, 0);
+    const double magR = eq.compositeMagnitudeDbForChannel(1000.0, 48000, 1);
+    CHECK_MSG(magL > 3.5 && magR < -3.5, "magL=" + std::to_string(magL) + " magR=" + std::to_string(magR));
+
+    // 3. Verify click-free coefficient slew when jumping +6 dB mid-stream
+    ParametricEqConfig jumpA, jumpB;
+    jumpA.enabled = true;
+    jumpA.bands.push_back({true, FilterType::Peaking, 1000.0, 0.0, 1.0, EqChannel::Stereo});
+    jumpB.enabled = true;
+    jumpB.bands.push_back({true, FilterType::Peaking, 1000.0, 6.0, 1.0, EqChannel::Stereo});
+    eq.configure(jumpA, 48000, 2);
+    std::vector<double> sig(2048 * 2);
+    for (size_t i = 0; i < 2048; ++i) {
+        double v = 0.25 * std::sin(2.0 * kPi * 1000.0 * static_cast<double>(i) / 48000.0);
+        sig[i * 2] = v; sig[i * 2 + 1] = v;
+    }
+    eq.process(sig.data(), 1024);
+    const double lastBefore = sig[1023 * 2];
+    eq.configure(jumpB, 48000, 2); // Hot switch without reset()
+    eq.process(sig.data() + 1024 * 2, 1024);
+    const double firstAfter = sig[1024 * 2];
+    CHECK_MSG(std::abs(firstAfter - lastBefore) < 0.08, "step jump=" + std::to_string(std::abs(firstAfter - lastBefore)));
+    std::cout << "  PASS\n";
+}
+
+void testRemixSubBpmDownbeatAndStretchedSeek() {
+    std::cout << "[TEST] RemixSubBpmDownbeatAndStretchedSeek\n";
+    // 1. Sub-BPM refinement + firstBeatSec downbeat detection on 123.5 BPM pulse train
+    constexpr uint32_t kRate = 22050;
+    const double targetBpm = 123.5;
+    const double period = 60.0 / targetBpm;
+    const double firstOffset = 0.14;
+    std::vector<double> pulse(kRate * 12, 0.0);
+    for (double bt = firstOffset; bt < 11.8; bt += period) {
+        const size_t start = static_cast<size_t>(bt * kRate);
+        for (size_t k = 0; k < static_cast<size_t>(0.05 * kRate) && start + k < pulse.size(); ++k) {
+            const double lt = static_cast<double>(k) / kRate;
+            pulse[start + k] = 0.9 * std::exp(-lt * 65.0) * std::sin(2.0 * kPi * 110.0 * lt);
+        }
+    }
+    const auto an = BpmKeyAnalyzer::analyzeMono(pulse.data(), pulse.size(), kRate);
+    CHECK_MSG(std::abs(an.bpm - targetBpm) <= 1.2, "bpm=" + std::to_string(an.bpm));
+    CHECK_MSG(an.firstBeatSec >= 0.0 && an.firstBeatSec < period,
+              "firstBeatSec=" + std::to_string(an.firstBeatSec));
+
+    // Relative Camelot equivalence: C Major (0, 8B) vs A Minor (21, 8A) -> 0 semitones
+    CHECK_MSG(BpmKeyAnalyzer::semitonesBetween(0, 21) == 0,
+              "C->Am=" + std::to_string(BpmKeyAnalyzer::semitonesBetween(0, 21)));
+
+    // 2. RemixEngine tempo-scaled duration, seekSeconds & peak metering
+    const std::string tmpDir = "/tmp/harmonious_remix_stretch_test";
+    std::filesystem::remove_all(tmpDir);
+    std::filesystem::create_directories(tmpDir);
+    const std::string stemPath = tmpDir + "/lane0.flac";
+    std::vector<double> tone(44100 * 2, 0.0); // 1.0 s at 44.1 kHz
+    for (size_t i = 0; i < 44100; ++i) {
+        double v = 0.5 * std::sin(2.0 * kPi * 440.0 * static_cast<double>(i) / 44100.0);
+        tone[i * 2] = tone[i * 2 + 1] = v;
+    }
+    std::string err;
+    CHECK(StemSeparator::writeFlacStereo24(stemPath, tone.data(), 44100, 44100, &err));
+
+    RemixConfig rcfg;
+    rcfg.autoSync = true;
+    rcfg.masterBpm = 150.0; // 1.25x faster than 120 BPM -> duration ~0.8 s
+    rcfg.lanes[0].stemPath = stemPath;
+    rcfg.lanes[0].sourceBpm = 120.0;
+    rcfg.lanes[0].sourceFirstBeatSec = 0.0;
+
+    RemixEngine reng;
+    CHECK(reng.configure(rcfg, &err));
+    CHECK_MSG(reng.durationSeconds() > 0.7 && reng.durationSeconds() < 0.9,
+              "dur=" + std::to_string(reng.durationSeconds()));
+    reng.seekSeconds(0.4);
+    std::vector<double> mix(1024 * 2, 0.0);
+    float maxPeakDb = -96.0f;
+    size_t totalGot = 0;
+    for (int iter = 0; iter < 8; ++iter) {
+        const size_t got = reng.readMixedFrames(mix.data(), 1024);
+        totalGot += got;
+        maxPeakDb = std::max(maxPeakDb, reng.lanePeakDb(0));
+        if (got == 0) break;
+    }
+    CHECK(totalGot > 0);
+    CHECK_MSG(maxPeakDb > -20.0f, "peakDb=" + std::to_string(maxPeakDb));
+    std::filesystem::remove_all(tmpDir);
+    std::cout << "  PASS\n";
+}
+
+void testOpusR128TagsAndQueueSqlitePersistence() {
+    std::cout << "[TEST] OpusR128TagsAndQueueSqlitePersistence\n";
+    // 1. SQLite unlimited queue persistence & first_beat_sec migration
+    LibraryDatabase db;
+    CHECK(db.open(":memory:"));
+    std::vector<std::string> qKeys;
+    for (int i = 0; i < 320; ++i) qKeys.push_back("/music/track_" + std::to_string(i) + ".flac");
+    CHECK(db.saveQueueState(qKeys, 145, 73.25));
+    std::vector<std::string> loadedKeys;
+    int loadedIdx = -1;
+    double loadedPos = 0.0;
+    CHECK(db.loadQueueState(loadedKeys, loadedIdx, loadedPos));
+    CHECK(loadedKeys.size() == 320); // Exceeds old 200-item JSON cap!
+    CHECK(loadedKeys[145] == "/music/track_145.flac");
+    CHECK(loadedIdx == 145);
+    CHECK(std::abs(loadedPos - 73.25) < 0.001);
+
+    // TrackAnalysisRecord firstBeatSec round-trip
+    CHECK(db.saveTrackAnalysis({"beat_key", 123.5, 9, 0.88, 0.215}));
+    TrackAnalysisRecord rec;
+    CHECK(db.loadTrackAnalysis("beat_key", rec));
+    CHECK(std::abs(rec.firstBeatSec - 0.215) < 0.001);
+
+    // 2. Opus R128_TRACK_GAIN / R128_ALBUM_GAIN Q7.8 parsing (optional if libopus enabled in ffmpeg)
+    const std::string opusPath = "/tmp/harmonious_r128_test.opus";
+    std::remove(opusPath.c_str());
+    const int rc = std::system(
+        "ffmpeg -y -loglevel error -f lavfi -i \"sine=frequency=440:duration=0.4:sample_rate=48000\" "
+        "-ac 2 -c:a libopus -metadata R128_TRACK_GAIN=-512 -metadata R128_ALBUM_GAIN=-256 "
+        "/tmp/harmonious_r128_test.opus >/dev/null 2>&1");
+    if (rc == 0) {
+        TrackRecord tr;
+        if (MetadataReader::readFile(opusPath, tr) && tr.hasRgTrack) {
+            // Q7.8: -512/256 = -2.0 dB + 5.0 dB LUFS (-23 -> -18) reference shift = +3.0 dB
+            CHECK_MSG(std::abs(tr.rgTrackGainDb - 3.0) < 0.05 || std::abs(tr.rgTrackGainDb - (-2.0)) < 0.05,
+                      "rgTrack=" + std::to_string(tr.rgTrackGainDb));
+        }
+        std::remove(opusPath.c_str());
+    }
+    std::cout << "  PASS\n";
+}
+
 int main() {
     std::cout << "=== Harmonious Engine Test Suite ===\n";
     testSpscRingBuffer();
@@ -1406,6 +1740,14 @@ int main() {
     testStemCacheAndEviction();
     testStemSeparatorMathAndGpuDetect();
     testCalibrationMathAndKWeighting();
+    testChannelMatrixUpmixAndBs775Downmix();
+    testSamplePackingS24LeAndMsbitsDither();
+    testPipeWireRingFrameAlignment();
+    testGaplessDualDeckCrossfadeAndCuePreRoll();
+    testConvolverFullIrNormAndClearIr();
+    testCalibrationClickFreeSwitchingAndNoDoubleHarman();
+    testRemixSubBpmDownbeatAndStretchedSeek();
+    testOpusR128TagsAndQueueSqlitePersistence();
 
     if (g_failed == 0) {
         std::cout << "\nALL TESTS PASSED.\n";

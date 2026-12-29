@@ -37,23 +37,30 @@ void Dynamics64::configure(const DynamicsConfig& config, uint32_t sampleRate, ui
     const double limRelSec = std::max(0.005, config.limiterReleaseMs * 0.001);
     limReleaseCoeff_ = std::exp(-1.0 / (limRelSec * static_cast<double>(sampleRate_)));
 
-    const size_t newLookahead = std::max<size_t>(
-        1, static_cast<size_t>(std::round(std::clamp(config.lookaheadMs, 0.1, 20.0) * 0.001 * sampleRate_)));
+    // Pre-allocate full 25 ms capacity once per sample rate/channel count so knob drags never wipe audio.
+    const size_t desiredCap = std::max<size_t>(
+        16, static_cast<size_t>(std::ceil(0.025 * static_cast<double>(sampleRate_))));
+    const size_t newLookahead = std::clamp<size_t>(
+        static_cast<size_t>(std::round(std::clamp(config.lookaheadMs, 0.1, 20.0) * 0.001 * sampleRate_)),
+        1, desiredCap);
 
-    if (newLookahead != lookaheadFrames_ || delayBuf_.size() != newLookahead * channels_) {
-        lookaheadFrames_ = newLookahead;
-        delayBuf_.assign(lookaheadFrames_ * channels_, 0.0);
-        peakRing_.assign(lookaheadFrames_, 0.0);
+    if (maxLookaheadCap_ != desiredCap || delayBuf_.size() != desiredCap * channels_) {
+        maxLookaheadCap_ = desiredCap;
+        delayBuf_.assign(maxLookaheadCap_ * channels_, 0.0);
+        peakDeque_.clear();
+        limSampleIdx_ = 0;
         delayWrite_ = 0;
         limGain_ = 1.0;
     }
+    lookaheadFrames_ = newLookahead;
 }
 
 void Dynamics64::reset() {
     compEnvDb_ = -120.0;
     lastCompGrDb_ = 0.0;
     std::fill(delayBuf_.begin(), delayBuf_.end(), 0.0);
-    std::fill(peakRing_.begin(), peakRing_.end(), 0.0);
+    peakDeque_.clear();
+    limSampleIdx_ = 0;
     delayWrite_ = 0;
     limGain_ = 1.0;
     lastLimGrDb_ = 0.0;
@@ -101,7 +108,7 @@ void Dynamics64::processCompressor(double* interleaved, size_t frames) {
 }
 
 void Dynamics64::processLimiter(double* interleaved, size_t frames) {
-    if (!limiterEnabled_ || frames == 0 || lookaheadFrames_ == 0) {
+    if (!limiterEnabled_ || frames == 0 || lookaheadFrames_ == 0 || maxLookaheadCap_ == 0) {
         if (softClip_) {
             const double ceil = ceilingLinear_;
             for (size_t i = 0; i < frames * channels_; ++i) {
@@ -115,6 +122,7 @@ void Dynamics64::processLimiter(double* interleaved, size_t frames) {
     double minGain = 1.0;
     const double ceil = ceilingLinear_;
     const size_t N = lookaheadFrames_;
+    const size_t cap = maxLookaheadCap_;
 
     for (size_t i = 0; i < frames; ++i) {
         double* frame = interleaved + i * channels_;
@@ -125,29 +133,34 @@ void Dynamics64::processLimiter(double* interleaved, size_t frames) {
             inPeak = std::max(inPeak, std::abs(frame[ch]));
         }
 
-        // Read oldest delayed frame, store new frame
-        double* slot = delayBuf_.data() + delayWrite_ * channels_;
-        peakRing_[delayWrite_] = inPeak;
-
-        // Compute required gain across the entire lookahead window
-        double maxPeak = 0.0;
-        for (size_t k = 0; k < N; ++k) {
-            if (peakRing_[k] > maxPeak) maxPeak = peakRing_[k];
+        // O(1) amortized monotonic sliding-window max over lookahead window N
+        const uint64_t idx = limSampleIdx_++;
+        while (!peakDeque_.empty() && peakDeque_.back().second <= inPeak) {
+            peakDeque_.pop_back();
         }
+        peakDeque_.emplace_back(idx, inPeak);
+        while (!peakDeque_.empty() && peakDeque_.front().first + N < idx) {
+            peakDeque_.pop_front();
+        }
+        const double maxPeak = peakDeque_.front().second;
 
         const double targetGain = (maxPeak > ceil) ? (ceil / maxPeak) : 1.0;
         if (targetGain < limGain_) {
-            // Instant attack over lookahead ensures delayed peak never exceeds ceiling
             limGain_ = targetGain;
         } else {
             limGain_ = limReleaseCoeff_ * limGain_ + (1.0 - limReleaseCoeff_) * targetGain;
             if (limGain_ > targetGain) limGain_ = targetGain;
         }
 
+        // Read delayed frame at (delayWrite_ - N) mod cap; write incoming frame at delayWrite_
+        const size_t readPos = (delayWrite_ + cap - (N % cap)) % cap;
+        double* readSlot = delayBuf_.data() + readPos * channels_;
+        double* writeSlot = delayBuf_.data() + delayWrite_ * channels_;
+
         for (uint32_t ch = 0; ch < channels_; ++ch) {
             const double inSample = frame[ch];
-            double outSample = slot[ch] * limGain_;
-            slot[ch] = inSample;
+            double outSample = readSlot[ch] * limGain_;
+            writeSlot[ch] = inSample;
             if (softClip_ && std::abs(outSample) > ceil * 0.95) {
                 outSample = ceil * std::tanh(outSample / ceil);
             } else {
@@ -157,7 +170,7 @@ void Dynamics64::processLimiter(double* interleaved, size_t frames) {
         }
 
         if (limGain_ < minGain) minGain = limGain_;
-        delayWrite_ = (delayWrite_ + 1) % N;
+        delayWrite_ = (delayWrite_ + 1) % cap;
     }
 
     lastLimGrDb_ = linearToDb(minGain);

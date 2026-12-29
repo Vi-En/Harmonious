@@ -147,6 +147,7 @@ OutputSettingsWidget::OutputSettingsWidget(LibraryDatabase* db, ModuleManager* m
         const QString devId = item->data(Qt::UserRole).toString();
         desiredDevice_ = devId;
         devCapsLabel_->setText(item->data(Qt::UserRole + 1).toString());
+        refreshPresetBindingsUi();
         emit outputConfigChanged(backendCombo_->currentText(), devId, static_cast<uint32_t>(bufferSlider_->value()));
     });
     outLay->addWidget(deviceList_);
@@ -155,6 +156,28 @@ OutputSettingsWidget::OutputSettingsWidget(LibraryDatabase* db, ModuleManager* m
     devCapsLabel_->setObjectName("mono");
     devCapsLabel_->setWordWrap(true);
     outLay->addWidget(devCapsLabel_);
+
+    auto* bindRow = new QHBoxLayout();
+    bindRow->setSpacing(12);
+    auto* bindTxt = new QLabel("Auto-Switch DSP");
+    bindTxt->setFixedWidth(128);
+    devPresetCombo_ = new QComboBox();
+    devPresetCombo_->setToolTip("Automatically load this saved DSP/EQ preset whenever this output device becomes active.");
+    connect(devPresetCombo_, &QComboBox::currentTextChanged, this, [this](const QString& txt) {
+        if (updating_) return;
+        const QString devId = deviceList_->currentItem()
+            ? deviceList_->currentItem()->data(Qt::UserRole).toString()
+            : desiredDevice_;
+        if (devId.isEmpty()) return;
+        const QString preset = devPresetCombo_->currentData().toString();
+        if (preset.isEmpty()) devicePresetMap_.remove(devId);
+        else devicePresetMap_.insert(devId, preset);
+        emit devicePresetBindingChanged(devId, preset);
+        (void)txt;
+    });
+    bindRow->addWidget(bindTxt);
+    bindRow->addWidget(devPresetCombo_, 1);
+    outLay->addLayout(bindRow);
 
     auto* bufRow = new QHBoxLayout();
     bufRow->setSpacing(12);
@@ -197,6 +220,12 @@ OutputSettingsWidget::OutputSettingsWidget(LibraryDatabase* db, ModuleManager* m
     xfadeRow->addWidget(xfadeSlider_, 1);
     xfadeRow->addWidget(xfadeLabel_);
     outLay->addLayout(xfadeRow);
+
+    closeToTrayTog_ = new TactileToggleWidget("Close to system tray (keep playing in background)");
+    connect(closeToTrayTog_, &TactileToggleWidget::toggled, this, [this](bool on) {
+        if (!updating_) emit closeToTrayChanged(on);
+    });
+    outLay->addWidget(closeToTrayTog_);
     root->addWidget(outCard);
 
     // Middle row: Silence Skip + Folders
@@ -309,6 +338,31 @@ OutputSettingsWidget::OutputSettingsWidget(LibraryDatabase* db, ModuleManager* m
     modulesStatusLabel_->setWordWrap(true);
     modLay->addWidget(modulesStatusLabel_);
 
+    modProgressRow_ = new QWidget();
+    auto* mpLay = new QHBoxLayout(modProgressRow_);
+    mpLay->setContentsMargins(0, 2, 0, 2);
+    mpLay->setSpacing(10);
+    modProgressBar_ = new QProgressBar();
+    modProgressBar_->setRange(0, 100);
+    modProgressBar_->setValue(0);
+    modProgressBar_->setFixedHeight(6);
+    modProgressBar_->setTextVisible(false);
+    modProgressLabel_ = new QLabel("0.0 MB");
+    modProgressLabel_->setObjectName("mono");
+    modProgressLabel_->setMinimumWidth(160);
+    auto* cancelDlBtn = new QPushButton("Cancel");
+    cancelDlBtn->setFixedHeight(26);
+    connect(cancelDlBtn, &QPushButton::clicked, this, [this]() {
+        if (modules_ && !activeModDownloadId_.isEmpty()) {
+            modules_->cancelInstall(activeModDownloadId_);
+        }
+    });
+    mpLay->addWidget(modProgressBar_, 1);
+    mpLay->addWidget(modProgressLabel_);
+    mpLay->addWidget(cancelDlBtn);
+    modProgressRow_->hide();
+    modLay->addWidget(modProgressRow_);
+
     auto* scDiv = new QFrame();
     scDiv->setObjectName("hairline");
     scDiv->setFixedHeight(1);
@@ -365,7 +419,29 @@ OutputSettingsWidget::OutputSettingsWidget(LibraryDatabase* db, ModuleManager* m
         connect(modules_, &ModuleManager::manifestFailed, this, [this](const QString& reason) {
             modulesStatusLabel_->setText("Release check failed: " + reason);
         });
+        connect(modules_, &ModuleManager::installProgress, this, [this](const QString& id, qint64 recv, qint64 tot) {
+            if (activeModDownloadId_ != id) {
+                activeModDownloadId_ = id;
+                modDownloadClock_.restart();
+            }
+            if (modProgressRow_) modProgressRow_->show();
+            const double recMb = static_cast<double>(recv) / (1024.0 * 1024.0);
+            const double totMb = static_cast<double>(tot) / (1024.0 * 1024.0);
+            const double sec = std::max(0.1, static_cast<double>(modDownloadClock_.elapsed()) * 0.001);
+            const double mbps = recMb / sec;
+            if (tot > 0) {
+                modProgressBar_->setRange(0, 100);
+                modProgressBar_->setValue(std::clamp(static_cast<int>((recv * 100) / tot), 0, 100));
+                modProgressLabel_->setText(QString("%1 / %2 MB · %3 MB/s")
+                    .arg(recMb, 0, 'f', 1).arg(totMb, 0, 'f', 1).arg(mbps, 0, 'f', 1));
+            } else {
+                modProgressBar_->setRange(0, 0);
+                modProgressLabel_->setText(QString("%1 MB · %2 MB/s").arg(recMb, 0, 'f', 1).arg(mbps, 0, 'f', 1));
+            }
+        });
         connect(modules_, &ModuleManager::installFinished, this, [this](const QString&, bool ok, const QString& msg) {
+            activeModDownloadId_.clear();
+            if (modProgressRow_) modProgressRow_->hide();
             modulesStatusLabel_->setText(ok ? msg : ("Install failed: " + msg));
             refreshModulesUi();
         });
@@ -385,6 +461,7 @@ OutputSettingsWidget::OutputSettingsWidget(LibraryDatabase* db, ModuleManager* m
     kf->addRow("Ctrl+B", new QLabel("Toggle Bit-Perfect Bypass"));
     kf->addRow("Ctrl+I", new QLabel("Toggle Studio Inspector"));
     kf->addRow("Ctrl+L", new QLabel("Toggle Focus Lyrics"));
+    kf->addRow("Ctrl+M", new QLabel("Toggle Compact Mini-Player"));
     keyLay->addLayout(kf);
     root->addWidget(keyCard);
     root->addStretch();
@@ -412,6 +489,12 @@ void OutputSettingsWidget::setStemCacheLimitGb(int gb) {
 void OutputSettingsWidget::setUseDiscreteGpu(bool on) {
     updating_ = true;
     if (gpuToggle_) gpuToggle_->setChecked(on);
+    updating_ = false;
+}
+
+void OutputSettingsWidget::setCloseToTray(bool on) {
+    updating_ = true;
+    if (closeToTrayTog_) closeToTrayTog_->setChecked(on);
     updating_ = false;
 }
 
@@ -535,6 +618,32 @@ void OutputSettingsWidget::setThemeMode(int mode) {
     updating_ = false;
 }
 
+void OutputSettingsWidget::setDevicePresetBindings(const QMap<QString, QString>& bindings) {
+    devicePresetMap_ = bindings;
+    refreshPresetBindingsUi();
+}
+
+void OutputSettingsWidget::refreshPresetBindingsUi() {
+    if (!devPresetCombo_) return;
+    const bool prevUpd = updating_;
+    updating_ = true;
+    devPresetCombo_->clear();
+    devPresetCombo_->addItem("(Keep current DSP state)", QString());
+    if (db_) {
+        for (const auto& preset : db_->loadDspPresets()) {
+            const QString qn = QString::fromStdString(preset.name);
+            devPresetCombo_->addItem(qn, qn);
+        }
+    }
+    const QString devId = deviceList_->currentItem()
+        ? deviceList_->currentItem()->data(Qt::UserRole).toString()
+        : desiredDevice_;
+    const QString bound = devicePresetMap_.value(devId);
+    const int idx = devPresetCombo_->findData(bound);
+    devPresetCombo_->setCurrentIndex(idx >= 0 ? idx : 0);
+    updating_ = prevUpd;
+}
+
 void OutputSettingsWidget::refreshDevices() {
     if (refreshingDevices_) return;
     refreshingDevices_ = true;
@@ -600,6 +709,7 @@ void OutputSettingsWidget::populateDevicesForBackend(const QString& backend) {
         deviceList_->setCurrentRow(selectIdx);
         devCapsLabel_->setText(deviceList_->item(selectIdx)->data(Qt::UserRole + 1).toString());
     }
+    refreshPresetBindingsUi();
 }
 
 void OutputSettingsWidget::refreshFolders() {

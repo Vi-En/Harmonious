@@ -28,6 +28,7 @@ struct TrackAnalysisRecord {
     double bpm = 0.0;
     int musicalKey = -1;
     double confidence = 0.0;
+    double firstBeatSec = 0.0;
 };
 
 struct RemixPresetRecord {
@@ -130,6 +131,7 @@ public:
     std::vector<PlaylistInfo> playlists() const;
     bool addToPlaylist(int64_t playlistId, int64_t trackId);
     bool removeFromPlaylist(int64_t playlistId, int position);
+    bool replacePlaylistItems(int64_t playlistId, const std::vector<int64_t>& trackIds);
     std::vector<TrackRecord> playlistTracks(int64_t playlistId) const;
     int64_t importM3u(const std::string& m3uPath, const std::string& playlistName = "");
     bool exportM3u(int64_t playlistId, const std::string& m3uPath) const;
@@ -153,6 +155,10 @@ public:
                         double positionSec, const std::string& note = "");
     std::vector<BookmarkRecord> bookmarks() const;
     bool deleteBookmark(int64_t id);
+
+    // Unlimited SQLite queue persistence (replaces 200-item JSON cap)
+    bool saveQueueState(const std::vector<std::string>& segmentKeys, int currentIndex, double positionSec);
+    bool loadQueueState(std::vector<std::string>& segmentKeys, int& currentIndex, double& positionSec) const;
 
 private:
     bool initSchema(std::string* error);

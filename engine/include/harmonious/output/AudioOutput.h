@@ -51,6 +51,10 @@ public:
     virtual bool isOpen() const = 0;
     virtual StreamFormat actualFormat() const = 0;
     virtual double latencyMs() const = 0;
+    virtual uint64_t xrunCount() const { return 0; }
+    virtual bool deviceLost() const { return false; }
+    virtual std::string activeMixerName() const { return {}; }
+    virtual int activeCardIndex() const { return -1; }
 
     // Optional hardware DAC mixer volume (works bit-perfectly without scaling PCM samples)
     virtual bool hasHardwareVolume() const { return false; }

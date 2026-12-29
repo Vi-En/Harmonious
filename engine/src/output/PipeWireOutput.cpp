@@ -134,4 +134,8 @@ double PipeWireOutput::latencyMs() const {
     return handle_ ? harmonious_pw_latency_ms(handle_) : 0.0;
 }
 
+uint64_t PipeWireOutput::xrunCount() const {
+    return handle_ ? harmonious_pw_xruns(handle_) : 0;
+}
+
 } // namespace harmonious

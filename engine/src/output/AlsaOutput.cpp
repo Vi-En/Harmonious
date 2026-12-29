@@ -28,6 +28,26 @@ int parseAlsaCardIndex(const std::string& devId) {
     return -1;
 }
 
+int mixerControlRank(const std::string& name, const std::string& preferred) {
+    if (!preferred.empty() && name == preferred) return 100;
+    // Lowercase match for ranking playback volume elements (never pick Mic/Line/Capture sidetone!).
+    std::string low = name;
+    std::transform(low.begin(), low.end(), low.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (low.find("mic") != std::string::npos || low.find("line") != std::string::npos
+        || low.find("aux") != std::string::npos || low.find("capture") != std::string::npos) {
+        return -1;
+    }
+    if (low == "pcm") return 90;
+    if (low == "digital") return 85;
+    if (low == "dac") return 80;
+    if (low == "headphone") return 75;
+    if (low == "master") return 70;
+    if (low.find("playback") != std::string::npos) return 60;
+    if (low.find("pcm") != std::string::npos) return 55;
+    return 10;
+}
+
 std::string probeMixerControlName(int cardIndex, const std::string& preferred) {
     if (cardIndex < 0) return {};
     snd_mixer_t* mixer = nullptr;
@@ -35,6 +55,7 @@ std::string probeMixerControlName(int cardIndex, const std::string& preferred) {
     char ctl[32];
     std::snprintf(ctl, sizeof(ctl), "hw:%d", cardIndex);
     std::string found;
+    int bestRank = -1;
     if (snd_mixer_attach(mixer, ctl) >= 0
         && snd_mixer_selem_register(mixer, nullptr, nullptr) >= 0
         && snd_mixer_load(mixer) >= 0) {
@@ -42,11 +63,11 @@ std::string probeMixerControlName(int cardIndex, const std::string& preferred) {
             if (!snd_mixer_selem_has_playback_volume(el)) continue;
             const char* name = snd_mixer_selem_get_name(el);
             if (!name) continue;
-            if (!preferred.empty() && preferred == name) {
+            const int rank = mixerControlRank(name, preferred);
+            if (rank > bestRank) {
+                bestRank = rank;
                 found = name;
-                break;
             }
-            if (found.empty()) found = name;
         }
     }
     snd_mixer_close(mixer);
@@ -286,6 +307,7 @@ bool AlsaOutput::open(const std::string& deviceId,
 
     snd_pcm_uframes_t bufFrames = 0;
     snd_pcm_hw_params_get_buffer_size(hw, &bufFrames);
+    const int sbits = snd_pcm_hw_params_get_sbits(hw);
     latencyMs_ = rate > 0 ? (static_cast<double>(bufFrames) * 1000.0 / static_cast<double>(rate)) : 0.0;
 
     if ((err = snd_pcm_prepare(pcm_)) < 0) {
@@ -294,14 +316,21 @@ bool AlsaOutput::open(const std::string& deviceId,
         return false;
     }
 
+    const uint32_t fmtBits = sampleFormatBitDepth(chosenFmt);
     actualFormat_.sampleRate = rate;
     actualFormat_.channels = channels;
     actualFormat_.sampleFormat = chosenFmt;
-    actualFormat_.bitsPerSample = sampleFormatBitDepth(chosenFmt);
+    actualFormat_.bitsPerSample = fmtBits;
+    // Record real hardware significant bits (e.g. 24 for UAC2 S32_LE 24-in-32 DACs).
+    actualFormat_.significantBits = (sbits > 0 && static_cast<uint32_t>(sbits) <= fmtBits)
+        ? static_cast<uint32_t>(sbits) : fmtBits;
     actualFormat_.codecName = "ALSA";
     actual = actualFormat_;
+    deviceLost_ = false;
+    xrunCount_ = 0;
 
     const int cardIdx = parseAlsaCardIndex(deviceId_);
+    activeCardIndex_ = cardIdx;
     if (cardIdx >= 0) {
         const DacProfile prof = dac::detectAlsaCardProfile(cardIdx);
         openHardwareMixer(cardIdx, prof.preferredMixerControl);
@@ -325,20 +354,25 @@ bool AlsaOutput::openHardwareMixer(int cardIndex, const std::string& preferredCo
         return false;
     }
     snd_mixer_elem_t* chosen = nullptr;
+    int bestRank = -1;
+    std::string chosenName;
     for (snd_mixer_elem_t* el = snd_mixer_first_elem(mixer_); el; el = snd_mixer_elem_next(el)) {
         if (!snd_mixer_selem_has_playback_volume(el)) continue;
         const char* name = snd_mixer_selem_get_name(el);
-        if (!preferredControl.empty() && name && preferredControl == name) {
+        if (!name) continue;
+        const int rank = mixerControlRank(name, preferredControl);
+        if (rank > bestRank) {
+            bestRank = rank;
             chosen = el;
-            break;
+            chosenName = name;
         }
-        if (!chosen) chosen = el;
     }
     if (!chosen) {
         closeHardwareMixer();
         return false;
     }
     mixerElem_ = chosen;
+    mixerName_ = chosenName;
     snd_mixer_selem_get_playback_volume_range(mixerElem_, &mixerMinVol_, &mixerMaxVol_);
     mixerHasDb_ = (snd_mixer_selem_get_playback_dB_range(mixerElem_, &mixerMinDb_, &mixerMaxDb_) == 0
                    && mixerMaxDb_ > mixerMinDb_);
@@ -348,6 +382,7 @@ bool AlsaOutput::openHardwareMixer(int cardIndex, const std::string& preferredCo
 
 void AlsaOutput::closeHardwareMixer() {
     mixerElem_ = nullptr;
+    mixerName_.clear();
     if (mixer_) {
         snd_mixer_close(mixer_);
         mixer_ = nullptr;
@@ -368,7 +403,8 @@ bool AlsaOutput::setHardwareVolumeDb(double db, bool muted) {
         return true;
     }
     if (mixerHasDb_) {
-        const long cDb = std::clamp<long>(static_cast<long>(std::llround(db * 100.0)),
+        // Shift logical [-60..0 dB] relative to mixerMaxDb_ so positive-range UAC2 firmwares (e.g. 0..+255 dB) work cleanly.
+        const long cDb = std::clamp<long>(mixerMaxDb_ + static_cast<long>(std::llround(db * 100.0)),
                                           mixerMinDb_, mixerMaxDb_);
         return snd_mixer_selem_set_playback_dB_all(mixerElem_, cDb, 0) >= 0;
     }
@@ -379,6 +415,7 @@ bool AlsaOutput::setHardwareVolumeDb(double db, bool muted) {
 
 bool AlsaOutput::getHardwareVolumeDb(double& db, bool& muted) const {
     if (!mixer_ || !mixerElem_) return false;
+    snd_mixer_handle_events(mixer_);
     if (mixerHasSwitch_) {
         int sw = 1;
         snd_mixer_selem_get_playback_switch(mixerElem_, SND_MIXER_SCHN_FRONT_LEFT, &sw);
@@ -389,7 +426,7 @@ bool AlsaOutput::getHardwareVolumeDb(double& db, bool& muted) const {
     if (mixerHasDb_) {
         long val = 0;
         if (snd_mixer_selem_get_playback_dB(mixerElem_, SND_MIXER_SCHN_FRONT_LEFT, &val) >= 0) {
-            db = static_cast<double>(val) / 100.0;
+            db = static_cast<double>(val - mixerMaxDb_) / 100.0;
             return true;
         }
     }
@@ -418,6 +455,7 @@ size_t AlsaOutput::write(const void* data, size_t frames) {
             remaining -= static_cast<size_t>(n);
             ptr += static_cast<size_t>(n) * frameBytes;
         } else if (n == -EPIPE) {
+            ++xrunCount_;
             snd_pcm_prepare(pcm_);
         } else if (n == -ESTRPIPE) {
             while (snd_pcm_resume(pcm_) == -EAGAIN) {
@@ -427,6 +465,7 @@ size_t AlsaOutput::write(const void* data, size_t frames) {
         } else if (n == -EAGAIN) {
             snd_pcm_wait(pcm_, 50);
         } else if (n == -ENODEV) {
+            deviceLost_ = true;
             break; // USB DAC unplugged cleanly
         } else {
             break;
@@ -465,6 +504,8 @@ void AlsaOutput::close() {
     }
     actualFormat_ = {};
     latencyMs_ = 0.0;
+    activeCardIndex_ = -1;
+    deviceLost_ = false;
 }
 
 } // namespace harmonious

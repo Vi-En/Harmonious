@@ -98,7 +98,7 @@ protected:
 
         const auto& pal = themePalette();
         const double baseSide = computeSide();
-        if (std::abs(baseSide - cachedSide_) > 0.5) {
+        if (std::abs(baseSide - cachedSide_) > 0.5 || std::abs(devicePixelRatioF() - cachedDpr_) > 0.01) {
             rebuildCurCache();
         }
 
@@ -158,10 +158,10 @@ private:
 
     void rebuildCurCache() {
         cachedSide_ = computeSide();
-        const double dpr = devicePixelRatioF();
-        cachedCur_ = scaleSquare(curPixmap_, cachedSide_, dpr);
+        cachedDpr_ = devicePixelRatioF();
+        cachedCur_ = scaleSquare(curPixmap_, cachedSide_, cachedDpr_);
         if (!prevPixmap_.isNull()) {
-            cachedPrev_ = scaleSquare(prevPixmap_, cachedSide_, dpr);
+            cachedPrev_ = scaleSquare(prevPixmap_, cachedSide_, cachedDpr_);
         }
     }
 
@@ -221,6 +221,7 @@ private:
     QPixmap cachedPrev_;
     qint64 curKey_ = 0;
     double cachedSide_ = 0.0;
+    double cachedDpr_ = 0.0;
     bool hasPixmap_ = false;
 
     SpringValue fadeSpring_{1.0, SpringParams::Fluid()};

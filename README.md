@@ -11,8 +11,13 @@ The core player is MIT-licensed and does not bundle any P2P code or ML model wei
 ![Player — Braun Ceramic](docs/screenshots/player-light.png)
 
 ### DSP Rack
-60-band parametric EQ, 10-band graphic EQ, undo/redo history, AutoEQ import, and bit-perfect bypass.
+60-band parametric EQ, 10-band graphic EQ, unified 0 dB filter frame with dashed `PREAMP` reference line, undo/redo history, 65+ AutoEQ presets, per-device auto-switching profiles, and bit-perfect bypass.
 ![DSP Rack](docs/screenshots/dsp-rack.png)
+
+### Signal Path Inspector & Mini-Player
+Live non-modal signal chain telemetry (DAC model/chip, significant bits, mixer dB, latency, XRUNs) and compact floating mini-player (`Ctrl+M`).
+![Signal Path Inspector](docs/screenshots/signal-path.png)
+![Compact Mini-Player](docs/screenshots/mini-player.png)
 
 ### Remix Studio
 Non-destructive 4-stem mixer (`Vocals`, `Drums`, `Bass`, `Other`) with BPM/key sync and FLAC/WAV export. Original tracks are never modified.
@@ -29,14 +34,14 @@ Output backend and hardware DAC controls, optional module installer (`Vi-En/Harm
 
 ## Features
 
-- **Playback and output**: Gapless decoding via FFmpeg (FLAC, WAV, ALAC, AIFF, MP3, OGG, Opus, DSF/DFF, and more), bit-perfect ALSA (`hw:`) and PipeWire outputs, and DSD/DoP guards to prevent sending raw DoP noise through software mixers.
-- **USB DAC support**: Hardware profile registry (including Fosi Audio DS1 / ES9038Q2M), hardware ALSA mixer volume control when in bit-perfect mode, and hot-plug detection.
-- **64-bit DSP rack**: Up to 60-band parametric EQ and 10-band graphic EQ with 64-step undo/redo/reset, AutoEQ import and Equalizer APO export, FIR convolution, crossfeed, Ambiophonics, per-channel delay, compressor/limiter, SoXR resampling, DSD modulator, and RubberBand time/pitch shifting.
-- **Sound calibration**: Studio Analytical (8-band, 3-step staircase) and Quick (6-band, 2-step) blind A/B/Neutral tests using exact ITU-R BS.1770 K-weighted loudness matching, 5 target curves (`Flat`, `Harman Over-Ear 2018`, `Harman In-Ear 2019`, `Diffuse Field`, `Warm Broadcast`), AutoEQ baseline selection, 24-bit/48 kHz offline reference signals (music loop and `-18 dBFS` pink noise), L/R center balance trim, 0–150% calibration strength scaler, per-band breakdown table, consistency score, and Equalizer APO `.txt` export.
-- **Library and metadata**: SQLite library index with incremental refresh (`F5` / `Ctrl+R`), CUE sheets, synced `.lrc` lyrics, EBU R128 loudness and dynamic range scanning, file deletion, tag editing, and optional online lookup for lyrics, artwork, and metadata (LRCLIB, Cover Art Archive, iTunes, MusicBrainz).
+- **Playback and output**: Gapless decoding via FFmpeg (FLAC, WAV, ALAC, AIFF, MP3, OGG, Opus with `R128_*_GAIN` Q7.8 parsing, DSF/DFF, and more), equal-power overlapping crossfade, bit-perfect ALSA (`hw:`) with D-Bus `org.freedesktop.ReserveDevice1` card reservation and PipeWire outputs, channel matrix upmix/ITU-R BS.775-3 downmix, `msbits`-aware dithering, and DSD/DoP guards to prevent sending raw DoP noise through software mixers.
+- **USB DAC support**: 34 curated USB DAC profiles (including Fosi Audio DS1 / ES9038Q2M), hardware ALSA mixer volume control with double-attenuation guard, live Signal Path Inspector (DAC chip, mixer dB, latency, XRUNs), per-output-device auto-switching DSP presets, and hot-plug detection.
+- **64-bit DSP rack & pro scopes**: Up to 60-band parametric EQ and 10-band graphic EQ with click-free ~8 ms coefficient slew, 64-step undo/redo/reset, L/R APO channel import/export, 65+ searchable AutoEQ headphone/IEM presets, FIR convolution with full-IR normalization, crossfeed, Ambiophonics, per-channel delay, `O(1)` sliding-window limiter/compressor, sample-rate-scaled AGC, SoXR resampling, DSD modulator, and RubberBand time/pitch shifting. The 5-mode Studio Inspector includes `SPEC` (`+3dB` RTA tilt toggle), triggered `SCOPE`, 300 ms smoothed `PHASE`, live EBU R128 `LUFS` / `LRA` / `dBTP`, and a scrolling thermal waterfall `GRAM`.
+- **Sound calibration**: Studio Analytical (8-band, 3-step staircase) and Quick (6-band, 2-step) blind A/B/Neutral tests using exact ITU-R BS.1770 K-weighted loudness matching, 5 target curves (`Flat`, `Harman Over-Ear 2018`, `Harman In-Ear 2019`, `Diffuse Field`, `Warm Broadcast`), searchable AutoEQ baseline with double-Harman guard, 24-bit/48 kHz offline reference signals (music loop and `-18 dBFS` pink noise), L/R center balance trim, 0–150% calibration strength scaler, per-band breakdown table, consistency score, and Equalizer APO `.txt` export.
+- **Library, drag-and-drop, and desktop integration**: SQLite library index with debounced `QFileSystemWatcher` auto-refresh (`F5` / `Ctrl+R`), unlimited SQLite queue persistence, quick filters (`All` / `Lossless` / `Hi-Res` / `DSD` / `Favorites`), drag-and-drop to Queue, Playlists (drop, reorder, remove), and Remix lanes, CUE sheets, synced `.lrc` lyrics, EBU R128 loudness and dynamic range scanning, file deletion, single and batch tag editing, optional online lookup (LRCLIB, Cover Art Archive, iTunes, MusicBrainz), Compact Mini-Player (`Ctrl+M`), optional system tray (`Close to system tray`), MPRIS2 (`mpris:artUrl`, `LoopStatus`, `Shuffle`, `Volume`, `Seeked`, `Raise`), and headless CLI flags (`--version`, `--help`, `--list-devices`, `--install-desktop`).
 - **Optional modules (`Settings -> Optional Modules & Stem Cache`)**:
-  - **Soulseek** (`harmonious-module-soulseek.tar.gz`, GPL-3.0-or-later): Separate download from GitHub Releases (uses headless `pynicotine`) providing search, downloads/uploads, shared folders, wishlists, and user browsing inside the app.
-  - **Remix Studio** (`harmonious-module-remix.tar.gz`, MIT): Supports non-destructive mixing of local files or already-cached stems out of the box, with `Fill 4 Lanes`, `Separate All`, and `Cancel` controls. Running stem separation (`htdemucs` / `htdemucs_6s` via `dlopen`'d ONNX Runtime) uses Demucs input normalization, reflection-padded power-triangular overlap-add, optional multi-shift averaging (`1×` / `2×` / `3×`), warm session caching, atomic FLAC cache writes, 6-stem fold-down, dual-input STFT support, and an optional **Discrete GPU (CUDA / ROCm)** toggle that falls back cleanly to CPU when GPU providers are absent. The ONNX bundle is not attached to GitHub Releases yet—you can build it with `packaging/build-module-remix.sh` once you supply `libonnxruntime.so` and `htdemucs.onnx`.
+  - **Soulseek** (`harmonious-module-soulseek.tar.gz`, GPL-3.0-or-later): Separate download from GitHub Releases (uses headless `pynicotine`) providing search with 180 ms debounce and `Free Slots` filter, download/upload queues with `ETA`, `"Download Entire Folder"`, shared folders, wishlists, and user browsing inside the app.
+  - **Remix Studio** (`harmonious-module-remix.tar.gz`, MIT): Separate turnkey CPU ONNX Runtime + MIT `HTDemucs` (`htdemucs_fp16weights.onnx`, ~145 MB compressed download) from GitHub Releases, plus `--cuda` and `--fp32` flags in `packaging/build-module-remix.sh` for building local GPU/FP32 packages. Supports non-destructive 4-lane mixing of local files or cached stems, sub-BPM and downbeat (`firstBeatSec`) auto-sync, relative Camelot key matching, lock-free live lane controls, per-lane peak meters, and optional **Discrete GPU (CUDA / ROCm)** fallback.
 
 ## Linux and Distro Support
 
@@ -98,11 +103,14 @@ sudo zypper install gcc-c++ make pkg-config qt6-base-devel qt6-svg-devel \
     libsamplerate-devel alsa-devel pipewire-devel libtag-devel sqlite3-devel
 ```
 
-Then build, test, and run:
+Then build, test, install (optional FHS target), or run:
 
 ```bash
 make
 make test
+# Optional system/prefix install:
+make install PREFIX=/usr/local
+# Or run directly:
 ./app/harmonious
 ```
 
@@ -117,7 +125,9 @@ make test
 
 # Optional modules and release manifest (SHA-256 checksums)
 ./packaging/build-module-soulseek.sh
-./packaging/build-module-remix.sh /path/to/libonnxruntime.so /path/to/htdemucs.onnx
+./packaging/build-module-remix.sh --fetch           # Universal CPU (~145 MB, MIT)
+# Or build a local CUDA GPU / FP32 package:
+./packaging/build-module-remix.sh --fetch --cuda
 ./packaging/build-modules-manifest.sh Vi-En/Harmonious latest
 ```
 

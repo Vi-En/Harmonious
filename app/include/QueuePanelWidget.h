@@ -27,6 +27,8 @@ public:
     void setNowPlaying(const TrackRecord& track, const QPixmap& cover);
     void setQueue(const std::vector<TrackRecord>& tracks, int currentIndex);
     void setMeterSnapshot(const MeterSnapshot& snap);
+    void decayMetersToSilence();
+    void setScopeDisplayMode(int mode);
     void setLyrics(const LyricsDocument& doc, const QString& trackTitle = "");
     void updateLyricPosition(double posSec);
     void refreshTheme();
@@ -44,6 +46,10 @@ signals:
     void bookmarkClicked();
     void editTagsClicked();
     void expandLyricsRequested();
+    void tracksDroppedToQueue(const QStringList& keys);
+
+protected:
+    bool eventFilter(QObject* watched, QEvent* event) override;
 
 private:
     QLabel* titleLabel_ = nullptr;

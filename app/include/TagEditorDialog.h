@@ -6,6 +6,7 @@
 #include <QLineEdit>
 #include <QPlainTextEdit>
 #include <QSpinBox>
+#include <vector>
 
 namespace harmonious::ui {
 
@@ -13,6 +14,10 @@ class TagEditorDialog : public QDialog {
     Q_OBJECT
 public:
     explicit TagEditorDialog(const TrackRecord& track, QWidget* parent = nullptr);
+
+    static bool execBatch(const std::vector<TrackRecord>& tracks,
+                          std::vector<TrackRecord>& outUpdated,
+                          QWidget* parent = nullptr);
 
     const TrackRecord& updatedTrack() const { return track_; }
     QString updatedLyrics() const { return lyricsEdit_->toPlainText(); }

@@ -4,11 +4,9 @@
 
 #include <QFrame>
 #include <QHBoxLayout>
-#include <QLabel>
 #include <QPainter>
 #include <QPushButton>
 #include <QScrollArea>
-#include <QVBoxLayout>
 
 namespace harmonious::ui {
 
@@ -18,6 +16,11 @@ public:
     explicit StatusLedWidget(const QColor& col, QWidget* parent = nullptr)
         : QWidget(parent), col_(col) {
         setFixedSize(12, 12);
+    }
+    void setColor(const QColor& col) {
+        if (col_ == col) return;
+        col_ = col;
+        update();
     }
 protected:
     void paintEvent(QPaintEvent*) override {
@@ -34,7 +37,7 @@ private:
 class ConnectorLineWidget : public QWidget {
 public:
     explicit ConnectorLineWidget(QWidget* parent = nullptr) : QWidget(parent) {
-        setFixedHeight(16);
+        setFixedHeight(14);
     }
 protected:
     void paintEvent(QPaintEvent*) override {
@@ -45,25 +48,32 @@ protected:
 };
 } // namespace
 
-SignalPathDialog::SignalPathDialog(const SignalPathSnapshot& snapshot, QWidget* parent)
-    : QDialog(parent) {
-    setWindowTitle("Signal Path");
-    resize(420, 480);
+SignalPathDialog::SignalPathDialog(const SignalPathSnapshot& snapshot,
+                                   std::function<SignalPathSnapshot()> liveProvider,
+                                   QWidget* parent)
+    : QDialog(parent), liveProvider_(std::move(liveProvider)) {
+    setWindowTitle("Signal Path Inspector");
+    resize(496, 540);
+    setModal(false);
 
-    const auto& pal = themePalette();
     auto* root = new QVBoxLayout(this);
     root->setContentsMargins(20, 20, 20, 18);
-    root->setSpacing(12);
+    root->setSpacing(10);
 
     auto* hdrRow = new QHBoxLayout();
     hdrRow->setSpacing(8);
-    const QColor hdrCol = snapshot.bitPerfectActive ? pal.accentBitPerfect : pal.accent;
-    hdrRow->addWidget(new StatusLedWidget(hdrCol));
-    auto* header = new QLabel(snapshot.bitPerfectActive ? "Bit-Perfect Path" : "64-Bit DSP Path");
-    header->setObjectName("viewTitle");
-    hdrRow->addWidget(header);
+    headerLed_ = new StatusLedWidget(themePalette().accent);
+    hdrRow->addWidget(headerLed_);
+    headerLabel_ = new QLabel("Signal Path");
+    headerLabel_->setObjectName("viewTitle");
+    hdrRow->addWidget(headerLabel_);
     hdrRow->addStretch();
     root->addLayout(hdrRow);
+
+    hwSummaryLabel_ = new QLabel();
+    hwSummaryLabel_->setObjectName("mono");
+    hwSummaryLabel_->setWordWrap(true);
+    root->addWidget(hwSummaryLabel_);
 
     auto* div = new QFrame();
     div->setObjectName("hairline");
@@ -76,16 +86,68 @@ SignalPathDialog::SignalPathDialog(const SignalPathSnapshot& snapshot, QWidget* 
     SmoothScrollFilter::attach(scroll);
 
     auto* container = new QWidget();
-    auto* list = new QVBoxLayout(container);
-    list->setSpacing(0);
-    list->setContentsMargins(0, 4, 0, 4);
+    listLayout_ = new QVBoxLayout(container);
+    listLayout_->setSpacing(0);
+    listLayout_->setContentsMargins(0, 4, 0, 4);
+    scroll->setWidget(container);
+    root->addWidget(scroll, 1);
 
+    auto* closeBtn = new QPushButton("Close");
+    connect(closeBtn, &QPushButton::clicked, this, &QDialog::close);
+    root->addWidget(closeBtn, 0, Qt::AlignRight);
+
+    updateSnapshot(snapshot);
+
+    if (liveProvider_) {
+        refreshTimer_ = new QTimer(this);
+        refreshTimer_->setInterval(500);
+        connect(refreshTimer_, &QTimer::timeout, this, [this]() {
+            if (isVisible() && liveProvider_) updateSnapshot(liveProvider_());
+        });
+        refreshTimer_->start();
+    }
+}
+
+void SignalPathDialog::updateSnapshot(const SignalPathSnapshot& snapshot) {
+    const auto& pal = themePalette();
+    const QColor hdrCol = snapshot.bitPerfectActive ? pal.accentBitPerfect : pal.accent;
+    static_cast<StatusLedWidget*>(headerLed_)->setColor(hdrCol);
+    headerLabel_->setText(snapshot.bitPerfectActive ? "Bit-Perfect Path" : "64-Bit DSP Path");
+
+    QStringList hwParts;
+    if (!snapshot.dacModel.empty()) {
+        QString d = QString::fromStdString(snapshot.dacModel);
+        if (!snapshot.dacChip.empty()) d += QString(" (%1)").arg(QString::fromStdString(snapshot.dacChip));
+        hwParts << d;
+    }
+    if (snapshot.output.significantBits > 0) {
+        hwParts << QString("HW %1-bit").arg(snapshot.output.significantBits);
+    }
+    if (snapshot.hardwareVolumeActive) {
+        hwParts << QString("Mixer %1: %2 dB")
+            .arg(snapshot.mixerControlName.empty() ? "DAC" : QString::fromStdString(snapshot.mixerControlName))
+            .arg(snapshot.hardwareVolumeDb, 0, 'f', 1);
+    }
+    hwParts << QString("Lat %1 ms").arg(snapshot.latencyMs, 0, 'f', 1);
+    hwParts << QString("XRUN %1").arg(snapshot.xruns);
+    hwSummaryLabel_->setText(hwParts.join("  ·  "));
+
+    rebuildStages(snapshot);
+}
+
+void SignalPathDialog::rebuildStages(const SignalPathSnapshot& snapshot) {
+    while (auto* item = listLayout_->takeAt(0)) {
+        if (auto* w = item->widget()) w->deleteLater();
+        delete item;
+    }
+
+    const auto& pal = themePalette();
     for (size_t i = 0; i < snapshot.stages.size(); ++i) {
         const auto& st = snapshot.stages[i];
         auto* card = new QFrame();
         card->setObjectName("rackModule");
         auto* row = new QHBoxLayout(card);
-        row->setContentsMargins(16, 12, 16, 12);
+        row->setContentsMargins(16, 10, 16, 10);
         row->setSpacing(12);
 
         const QColor dc = (st.quality == SignalQuality::BitPerfect) ? pal.accentBitPerfect
@@ -103,20 +165,13 @@ SignalPathDialog::SignalPathDialog(const SignalPathSnapshot& snapshot, QWidget* 
         txtCol->addWidget(title);
         txtCol->addWidget(detail);
         row->addLayout(txtCol, 1);
-        list->addWidget(card);
+        listLayout_->addWidget(card);
 
         if (i + 1 < snapshot.stages.size()) {
-            list->addWidget(new ConnectorLineWidget());
+            listLayout_->addWidget(new ConnectorLineWidget());
         }
     }
-
-    list->addStretch();
-    scroll->setWidget(container);
-    root->addWidget(scroll, 1);
-
-    auto* closeBtn = new QPushButton("Close");
-    connect(closeBtn, &QPushButton::clicked, this, &QDialog::accept);
-    root->addWidget(closeBtn, 0, Qt::AlignRight);
+    listLayout_->addStretch();
 }
 
 } // namespace harmonious::ui

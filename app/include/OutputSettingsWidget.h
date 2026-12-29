@@ -5,8 +5,11 @@
 #include "harmonious/output/AudioOutput.h"
 
 #include <QComboBox>
+#include <QElapsedTimer>
 #include <QLabel>
 #include <QListWidget>
+#include <QProgressBar>
+#include <QPushButton>
 #include <QSlider>
 #include <QWidget>
 
@@ -29,6 +32,9 @@ public:
     void setModulesRepo(const QString& repo);
     void setStemCacheLimitGb(int gb);
     void setUseDiscreteGpu(bool on);
+    void setCloseToTray(bool on);
+    void setDevicePresetBindings(const QMap<QString, QString>& bindings);
+    void refreshPresetBindingsUi();
     void refreshDevices();
     void refreshFolders();
     void refreshModulesUi();
@@ -43,6 +49,8 @@ signals:
     void modulesRepoChanged(const QString& repo);
     void stemCacheLimitChanged(int gb);
     void discreteGpuChanged(bool on);
+    void closeToTrayChanged(bool on);
+    void devicePresetBindingChanged(const QString& deviceId, const QString& presetName);
     void rescanLibraryRequested();
     void scanLoudnessRequested();
     void scanAlbumLoudnessRequested();
@@ -72,15 +80,23 @@ private:
     QWidget* dacCard_ = nullptr;
     QString detectedExclusiveDacId_;
     QLabel* devCapsLabel_ = nullptr;
+    QComboBox* devPresetCombo_ = nullptr;
+    QMap<QString, QString> devicePresetMap_;
     QListWidget* folderList_ = nullptr;
     QLabel* scanStatusLabel_ = nullptr;
     QWidget* modulesContainer_ = nullptr;
     QLabel* modulesStatusLabel_ = nullptr;
+    QWidget* modProgressRow_ = nullptr;
+    QProgressBar* modProgressBar_ = nullptr;
+    QLabel* modProgressLabel_ = nullptr;
+    QString activeModDownloadId_;
+    QElapsedTimer modDownloadClock_;
     QWidget* repoEditWidget_ = nullptr;
     QLabel* stemCacheLabel_ = nullptr;
     QWidget* stemLimitSpinWidget_ = nullptr;
     TactileToggleWidget* gpuToggle_ = nullptr;
     QLabel* gpuStatusLabel_ = nullptr;
+    TactileToggleWidget* closeToTrayTog_ = nullptr;
     bool refreshingDevices_ = false;
 };
 

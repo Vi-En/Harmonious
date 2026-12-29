@@ -11,6 +11,14 @@
 
 namespace harmonious {
 
+namespace {
+size_t nextPow2(size_t n) {
+    size_t p = 1;
+    while (p < n && p < (1u << 20)) p <<= 1;
+    return p;
+}
+} // namespace
+
 Convolver64::Convolver64()
     : inBufL_(kFftSize, 0.0),
       inBufR_(kFftSize, 0.0),
@@ -24,6 +32,9 @@ Convolver64::Convolver64()
 }
 
 Convolver64::~Convolver64() {
+    shuttingDown_.store(true, std::memory_order_release);
+    loadGen_.fetch_add(1, std::memory_order_release);
+    if (loaderThread_.joinable()) loaderThread_.join();
     destroyPlans();
 }
 
@@ -45,12 +56,16 @@ void Convolver64::destroyPlans() {
 }
 
 void Convolver64::clearIr() {
-    irPart_.clear();
+    loadGen_.fetch_add(1, std::memory_order_release);
+    activeIr_.store(nullptr, std::memory_order_release);
     fdlL_.clear();
     fdlR_.clear();
-    numPartitions_ = 0;
-    irChannels_ = 0;
-    info_ = {};
+    fdlPartitions_ = 0;
+    {
+        std::lock_guard<std::mutex> lock(infoMutex_);
+        info_ = {};
+        inMemoryIr_ = false;
+    }
     reset();
 }
 
@@ -61,23 +76,23 @@ void Convolver64::reset() {
     std::fill(wetOutR_.begin(), wetOutR_.end(), 0.0);
     std::fill(dryDelayL_.begin(), dryDelayL_.end(), 0.0);
     std::fill(dryDelayR_.begin(), dryDelayR_.end(), 0.0);
-    for (auto& p : fdlL_) std::fill(p.begin(), p.end(), std::complex<double>{0.0, 0.0});
-    for (auto& p : fdlR_) std::fill(p.begin(), p.end(), std::complex<double>{0.0, 0.0});
+    std::fill(fdlL_.begin(), fdlL_.end(), std::complex<double>{0.0, 0.0});
+    std::fill(fdlR_.begin(), fdlR_.end(), std::complex<double>{0.0, 0.0});
     fdlPos_ = 0;
     hopPos_ = 0;
 }
 
-bool Convolver64::buildPartitionsFromPlanar(const std::vector<std::vector<double>>& irCh,
-                                            uint32_t irChannels,
-                                            uint32_t targetSampleRate,
-                                            bool normalize) {
-    if (irCh.empty() || irCh[0].empty() || !fwdPlan_ || !fftTime_ || !fftFreq_) return false;
+std::shared_ptr<Convolver64::CompiledIr> Convolver64::buildIrFromPlanar(
+    const std::vector<std::vector<double>>& irCh,
+    uint32_t irChannels,
+    uint32_t targetSampleRate,
+    bool normalize) {
+    if (irCh.empty() || irCh[0].empty()) return nullptr;
 
     const size_t taps = irCh[0].size();
     const size_t numFilters = (irChannels >= 4) ? 4 : (irChannels == 2 ? 2 : 1);
     const size_t parts = (taps + kBlockSize - 1) / kBlockSize;
 
-    // Optional energy/peak normalization to keep IR output safe against clipping
     std::vector<std::vector<double>> work(numFilters);
     double maxEnergy = 0.0;
     for (size_t f = 0; f < numFilters; ++f) {
@@ -87,24 +102,42 @@ bool Convolver64::buildPartitionsFromPlanar(const std::vector<std::vector<double
         if (e > maxEnergy) maxEnergy = e;
     }
 
+    // Full-IR spectral peak normalization (handles long room IRs and linear-phase symmetric FIRs).
     if (normalize && maxEnergy > 1e-12) {
-        // Compute max spectral magnitude across frequencies for unity peak gain
+        const size_t normN = std::max(kFftSize, nextPow2(taps));
+        const size_t normBins = normN / 2 + 1;
         double maxMag = 0.0;
-        auto* freqOut = static_cast<fftw_complex*>(fftFreq_);
-        const size_t n = std::min(taps, kFftSize);
-        for (size_t f = 0; f < numFilters; ++f) {
-            std::memset(fftTime_, 0, kFftSize * sizeof(double));
-            std::memcpy(fftTime_, work[f].data(), n * sizeof(double));
-            fftw_execute(static_cast<fftw_plan>(fwdPlan_));
-            for (size_t k = 0; k < kFreqBins; ++k) {
-                const double re = freqOut[k][0];
-                const double im = freqOut[k][1];
-                const double m = std::sqrt(re * re + im * im);
-                if (m > maxMag) maxMag = m;
+        {
+            double* nTime = nullptr;
+            fftw_complex* nFreq = nullptr;
+            fftw_plan nPlan = nullptr;
+            {
+                std::lock_guard<std::mutex> lock(fftwPlanMutex());
+                nTime = fftw_alloc_real(normN);
+                nFreq = fftw_alloc_complex(normBins);
+                nPlan = fftw_plan_dft_r2c_1d(static_cast<int>(normN), nTime, nFreq, FFTW_ESTIMATE);
+            }
+            if (nTime && nFreq && nPlan) {
+                for (size_t f = 0; f < numFilters; ++f) {
+                    std::memset(nTime, 0, normN * sizeof(double));
+                    const size_t nCopy = std::min(work[f].size(), normN);
+                    std::memcpy(nTime, work[f].data(), nCopy * sizeof(double));
+                    fftw_execute(nPlan);
+                    for (size_t k = 0; k < normBins; ++k) {
+                        const double re = nFreq[k][0];
+                        const double im = nFreq[k][1];
+                        const double m = std::sqrt(re * re + im * im);
+                        if (m > maxMag) maxMag = m;
+                    }
+                }
+            }
+            {
+                std::lock_guard<std::mutex> lock(fftwPlanMutex());
+                if (nPlan) fftw_destroy_plan(nPlan);
+                if (nFreq) fftw_free(nFreq);
+                if (nTime) fftw_free(nTime);
             }
         }
-        // Only attenuate if IR boosts above unity (keeps Dirac / low-gain IRs accurate)
-        // Or if energy is far larger than unity.
         const double scale = (maxMag > 1.0) ? (1.0 / maxMag) : 1.0;
         if (scale < 1.0) {
             for (size_t f = 0; f < numFilters; ++f) {
@@ -113,32 +146,61 @@ bool Convolver64::buildPartitionsFromPlanar(const std::vector<std::vector<double
         }
     }
 
-    irPart_.assign(numFilters, std::vector<std::vector<std::complex<double>>>(
-        parts, std::vector<std::complex<double>>(kFreqBins, {0.0, 0.0})));
+    auto compiled = std::make_shared<CompiledIr>();
+    compiled->numPartitions = parts;
+    compiled->irChannels = static_cast<uint32_t>(numFilters);
+    compiled->irSlab.assign(numFilters * parts * kFreqBins, {0.0, 0.0});
 
-    auto* freqOut = static_cast<fftw_complex*>(fftFreq_);
+    // Thread-safe private scratch buffers for partition FFT compilation
+    double* pTime = nullptr;
+    fftw_complex* pFreq = nullptr;
+    fftw_plan pPlan = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(fftwPlanMutex());
+        pTime = fftw_alloc_real(kFftSize);
+        pFreq = fftw_alloc_complex(kFreqBins);
+        pPlan = fftw_plan_dft_r2c_1d(static_cast<int>(kFftSize), pTime, pFreq, FFTW_ESTIMATE);
+    }
+    if (!pTime || !pFreq || !pPlan) {
+        std::lock_guard<std::mutex> lock(fftwPlanMutex());
+        if (pPlan) fftw_destroy_plan(pPlan);
+        if (pFreq) fftw_free(pFreq);
+        if (pTime) fftw_free(pTime);
+        return nullptr;
+    }
+
     const double invN = 1.0 / static_cast<double>(kFftSize);
-
     for (size_t f = 0; f < numFilters; ++f) {
         for (size_t p = 0; p < parts; ++p) {
-            std::memset(fftTime_, 0, kFftSize * sizeof(double));
+            std::memset(pTime, 0, kFftSize * sizeof(double));
             const size_t offset = p * kBlockSize;
             const size_t copyLen = std::min(kBlockSize, taps - offset);
-            std::memcpy(fftTime_, work[f].data() + offset, copyLen * sizeof(double));
-            fftw_execute(static_cast<fftw_plan>(fwdPlan_));
+            std::memcpy(pTime, work[f].data() + offset, copyLen * sizeof(double));
+            fftw_execute(pPlan);
+            std::complex<double>* dst = compiled->irSlab.data() + (f * parts + p) * kFreqBins;
             for (size_t k = 0; k < kFreqBins; ++k) {
-                irPart_[f][p][k] = {freqOut[k][0] * invN, freqOut[k][1] * invN};
+                dst[k] = {pFreq[k][0] * invN, pFreq[k][1] * invN};
             }
         }
     }
 
-    fdlL_.assign(parts, std::vector<std::complex<double>>(kFreqBins, {0.0, 0.0}));
-    fdlR_.assign(parts, std::vector<std::complex<double>>(kFreqBins, {0.0, 0.0}));
-    numPartitions_ = parts;
-    irChannels_ = static_cast<uint32_t>(numFilters);
-    sampleRate_ = targetSampleRate;
-    reset();
-    return true;
+    {
+        std::lock_guard<std::mutex> lock(fftwPlanMutex());
+        fftw_destroy_plan(pPlan);
+        fftw_free(pFreq);
+        fftw_free(pTime);
+    }
+    compiled->info.workingSampleRate = targetSampleRate;
+    return compiled;
+}
+
+void Convolver64::installCompiledIr(std::shared_ptr<CompiledIr> ir) {
+    if (!ir) return;
+    {
+        std::lock_guard<std::mutex> lock(infoMutex_);
+        info_ = ir->info;
+    }
+    activeIr_.store(std::shared_ptr<const CompiledIr>(std::move(ir)), std::memory_order_release);
 }
 
 bool Convolver64::loadIrSamples(const double* interleaved, size_t frames, uint32_t irChannels,
@@ -146,6 +208,7 @@ bool Convolver64::loadIrSamples(const double* interleaved, size_t frames, uint32
                                 bool normalize, const std::string& label) {
     clearIr();
     if (!interleaved || frames == 0 || irChannels == 0 || irSampleRate == 0 || targetSampleRate == 0) {
+        std::lock_guard<std::mutex> lock(infoMutex_);
         info_.error = "Invalid impulse response parameters.";
         return false;
     }
@@ -154,7 +217,6 @@ bool Convolver64::loadIrSamples(const double* interleaved, size_t frames, uint32
     const uint32_t useCh = (irChannels >= 4) ? 4 : (irChannels == 2 ? 2 : 1);
 
     std::vector<double> workingInterleaved(interleaved, interleaved + cappedFrames * irChannels);
-    // Remap to useCh if > 4 channels
     if (irChannels != useCh) {
         std::vector<double> remapped(cappedFrames * useCh, 0.0);
         for (size_t i = 0; i < cappedFrames; ++i) {
@@ -193,111 +255,209 @@ bool Convolver64::loadIrSamples(const double* interleaved, size_t frames, uint32
         }
     }
 
-    if (!buildPartitionsFromPlanar(planar, useCh, targetSampleRate, normalize)) {
+    auto compiled = buildIrFromPlanar(planar, useCh, targetSampleRate, normalize);
+    if (!compiled) {
+        std::lock_guard<std::mutex> lock(infoMutex_);
         info_.error = "Failed to build FIR partitions.";
         return false;
     }
 
-    info_.loaded = true;
-    info_.path = label;
-    info_.channels = useCh;
-    info_.taps = finalFrames;
-    info_.nativeSampleRate = irSampleRate;
-    info_.workingSampleRate = targetSampleRate;
-    info_.error.clear();
+    compiled->info.loaded = true;
+    compiled->info.path = label;
+    compiled->info.channels = useCh;
+    compiled->info.taps = finalFrames;
+    compiled->info.nativeSampleRate = irSampleRate;
+    compiled->info.workingSampleRate = targetSampleRate;
+    compiled->info.error.clear();
+
+    fdlL_.assign(compiled->numPartitions * kFreqBins, {0.0, 0.0});
+    fdlR_.assign(compiled->numPartitions * kFreqBins, {0.0, 0.0});
+    fdlPartitions_ = compiled->numPartitions;
+    sampleRate_ = targetSampleRate;
+    {
+        std::lock_guard<std::mutex> lock(infoMutex_);
+        inMemoryIr_ = true;
+    }
+    reset();
+    installCompiledIr(std::move(compiled));
     return true;
 }
 
 void Convolver64::configure(const ConvolverConfig& config, uint32_t sampleRate) {
+    const uint32_t newRate = sampleRate > 0 ? sampleRate : 48000;
+    const bool hadPath = !config_.irPath.empty();
+    bool loadedNow = false;
+    bool memLoaded = false;
+    {
+        std::lock_guard<std::mutex> lock(infoMutex_);
+        loadedNow = info_.loaded;
+        memLoaded = inMemoryIr_;
+    }
     const bool needReload = (config.irPath != config_.irPath)
         || (config.normalizeIr != config_.normalizeIr)
-        || (sampleRate != sampleRate_ && info_.loaded);
+        || (newRate != sampleRate_ && loadedNow);
 
     config_ = config;
     enabled_ = config.enabled;
-    sampleRate_ = sampleRate > 0 ? sampleRate : 48000;
+    sampleRate_ = newRate;
 
-    const double w = std::clamp(config.wetPercent / 100.0, 0.0, 1.0);
-    wet_ = w;
-    dry_ = 1.0 - w;
-    preampLinear_ = std::pow(10.0, std::clamp(config.preampDb, -36.0, 24.0) / 20.0);
+    targetWet_ = std::clamp(config.wetPercent / 100.0, 0.0, 1.0);
+    targetPreampLinear_ = std::pow(10.0, std::clamp(config.preampDb, -36.0, 24.0) / 20.0);
+    mixSlewCoeff_ = std::exp(-1.0 / (0.008 * static_cast<double>(newRate))); // ~8 ms click-free mix slew
 
-    if (!config.irPath.empty() && needReload) {
+    if (config.irPath.empty()) {
+        if (hadPath || (!memLoaded && loadedNow)) {
+            clearIr();
+        }
+        return;
+    }
+
+    if (!needReload) return;
+    {
+        std::lock_guard<std::mutex> lock(infoMutex_);
+        inMemoryIr_ = false;
+    }
+
+    // Compile IR asynchronously off the audio output thread and swap atomically via shared_ptr.
+    if (loaderThread_.joinable()) {
+        loadGen_.fetch_add(1, std::memory_order_release);
+        loaderThread_.join();
+    }
+    const uint64_t myGen = loadGen_.fetch_add(1, std::memory_order_release) + 1;
+    const std::string pathCopy = config.irPath;
+    const bool normCopy = config.normalizeIr;
+    const uint32_t srCopy = newRate;
+
+    loaderThread_ = std::thread([this, myGen, pathCopy, normCopy, srCopy]() {
         AudioDecoder dec;
         std::string err;
-        if (!dec.open(config.irPath, &err)) {
-            clearIr();
-            info_.path = config.irPath;
-            info_.error = err;
+        if (!dec.open(pathCopy, &err)) {
+            if (loadGen_.load(std::memory_order_acquire) == myGen && !shuttingDown_.load()) {
+                std::lock_guard<std::mutex> lock(infoMutex_);
+                info_.loaded = false;
+                info_.path = pathCopy;
+                info_.error = err;
+            }
             return;
         }
         const auto fmt = dec.format();
         if (!fmt.isValid()) {
-            clearIr();
-            info_.path = config.irPath;
-            info_.error = "Invalid IR stream format.";
+            if (loadGen_.load(std::memory_order_acquire) == myGen && !shuttingDown_.load()) {
+                std::lock_guard<std::mutex> lock(infoMutex_);
+                info_.loaded = false;
+                info_.path = pathCopy;
+                info_.error = "Invalid IR stream format.";
+            }
             return;
         }
         std::vector<double> samples;
         constexpr size_t kChunk = 4096;
         std::vector<double> tmp(kChunk * fmt.channels);
         while (samples.size() / fmt.channels < kMaxIrFrames) {
+            if (loadGen_.load(std::memory_order_acquire) != myGen || shuttingDown_.load()) return;
             const size_t n = dec.readFrames(tmp.data(), kChunk);
             if (n == 0) break;
             samples.insert(samples.end(), tmp.begin(), tmp.begin() + n * fmt.channels);
         }
-        const size_t frames = samples.size() / fmt.channels;
-        loadIrSamples(samples.data(), frames, fmt.channels, fmt.sampleRate,
-                      sampleRate_, config.normalizeIr, config.irPath);
-    } else if (config.irPath.empty() && !config_.irPath.empty() && info_.loaded) {
-        clearIr();
-    }
+        if (loadGen_.load(std::memory_order_acquire) != myGen || shuttingDown_.load()) return;
+
+        const size_t cappedFrames = std::min(samples.size() / fmt.channels, kMaxIrFrames);
+        const uint32_t useCh = (fmt.channels >= 4) ? 4 : (fmt.channels == 2 ? 2 : 1);
+        std::vector<double> workingInterleaved(samples.data(), samples.data() + cappedFrames * fmt.channels);
+        if (fmt.channels != useCh) {
+            std::vector<double> remapped(cappedFrames * useCh, 0.0);
+            for (size_t i = 0; i < cappedFrames; ++i) {
+                for (uint32_t c = 0; c < useCh; ++c) remapped[i * useCh + c] = workingInterleaved[i * fmt.channels + c];
+            }
+            workingInterleaved.swap(remapped);
+        }
+        size_t finalFrames = cappedFrames;
+        if (fmt.sampleRate != srCopy) {
+            SoxrResampler64 rs;
+            ResamplerConfig rcfg;
+            rcfg.quality = ResamplerQuality::VeryHigh;
+            rcfg.phase = ResamplerPhase::Linear;
+            if (rs.configure(fmt.sampleRate, srCopy, useCh, rcfg)) {
+                std::vector<double> resampled;
+                rs.process(workingInterleaved.data(), cappedFrames, resampled);
+                rs.flush(resampled);
+                if (!resampled.empty()) {
+                    workingInterleaved.swap(resampled);
+                    finalFrames = std::min(workingInterleaved.size() / useCh, kMaxIrFrames);
+                }
+            }
+        }
+        std::vector<std::vector<double>> planar(useCh, std::vector<double>(finalFrames, 0.0));
+        for (size_t i = 0; i < finalFrames; ++i) {
+            for (uint32_t c = 0; c < useCh; ++c) planar[c][i] = workingInterleaved[i * useCh + c];
+        }
+        auto compiled = buildIrFromPlanar(planar, useCh, srCopy, normCopy);
+        if (!compiled) return;
+        compiled->info.loaded = true;
+        compiled->info.path = pathCopy;
+        compiled->info.channels = useCh;
+        compiled->info.taps = finalFrames;
+        compiled->info.nativeSampleRate = fmt.sampleRate;
+        compiled->info.workingSampleRate = srCopy;
+        compiled->info.error.clear();
+
+        if (loadGen_.load(std::memory_order_acquire) == myGen && !shuttingDown_.load()) {
+            {
+                std::lock_guard<std::mutex> lock(infoMutex_);
+                info_ = compiled->info;
+            }
+            activeIr_.store(std::shared_ptr<const CompiledIr>(std::move(compiled)), std::memory_order_release);
+        }
+    });
 }
 
-void Convolver64::processBlock() {
+void Convolver64::processBlock(const CompiledIr& ir) {
+    const size_t parts = ir.numPartitions;
+    if (fdlPartitions_ != parts) {
+        fdlL_.assign(parts * kFreqBins, {0.0, 0.0});
+        fdlR_.assign(parts * kFreqBins, {0.0, 0.0});
+        fdlPartitions_ = parts;
+        fdlPos_ = 0;
+    }
+
     auto* freqBuf = static_cast<fftw_complex*>(fftFreq_);
 
-    // 1. FFT of current overlap-save input blocks (L and R)
     std::memcpy(fftTime_, inBufL_.data(), kFftSize * sizeof(double));
     fftw_execute(static_cast<fftw_plan>(fwdPlan_));
-    for (size_t k = 0; k < kFreqBins; ++k) {
-        fdlL_[fdlPos_][k] = {freqBuf[k][0], freqBuf[k][1]};
-    }
+    std::complex<double>* fdlCurL = fdlL_.data() + fdlPos_ * kFreqBins;
+    for (size_t k = 0; k < kFreqBins; ++k) fdlCurL[k] = {freqBuf[k][0], freqBuf[k][1]};
 
     std::memcpy(fftTime_, inBufR_.data(), kFftSize * sizeof(double));
     fftw_execute(static_cast<fftw_plan>(fwdPlan_));
-    for (size_t k = 0; k < kFreqBins; ++k) {
-        fdlR_[fdlPos_][k] = {freqBuf[k][0], freqBuf[k][1]};
-    }
+    std::complex<double>* fdlCurR = fdlR_.data() + fdlPos_ * kFreqBins;
+    for (size_t k = 0; k < kFreqBins; ++k) fdlCurR[k] = {freqBuf[k][0], freqBuf[k][1]};
 
-    // 2. Spectral multiply-accumulate across partitions
     std::fill(accL_.begin(), accL_.end(), std::complex<double>{0.0, 0.0});
     std::fill(accR_.begin(), accR_.end(), std::complex<double>{0.0, 0.0});
 
-    for (size_t p = 0; p < numPartitions_; ++p) {
-        const size_t fdlIdx = (fdlPos_ + numPartitions_ - p) % numPartitions_;
-        const auto& xL = fdlL_[fdlIdx];
-        const auto& xR = fdlR_[fdlIdx];
+    for (size_t p = 0; p < parts; ++p) {
+        const size_t fdlIdx = (fdlPos_ + parts - p) % parts;
+        const std::complex<double>* xL = fdlL_.data() + fdlIdx * kFreqBins;
+        const std::complex<double>* xR = fdlR_.data() + fdlIdx * kFreqBins;
 
-        if (irChannels_ == 1) {
-            const auto& h = irPart_[0][p];
+        if (ir.irChannels == 1) {
+            const std::complex<double>* h = ir.irSlab.data() + p * kFreqBins;
             for (size_t k = 0; k < kFreqBins; ++k) {
                 accL_[k] += xL[k] * h[k];
                 accR_[k] += xR[k] * h[k];
             }
-        } else if (irChannels_ == 2) {
-            const auto& hL = irPart_[0][p];
-            const auto& hR = irPart_[1][p];
+        } else if (ir.irChannels == 2) {
+            const std::complex<double>* hL = ir.irSlab.data() + p * kFreqBins;
+            const std::complex<double>* hR = ir.irSlab.data() + (parts + p) * kFreqBins;
             for (size_t k = 0; k < kFreqBins; ++k) {
                 accL_[k] += xL[k] * hL[k];
                 accR_[k] += xR[k] * hR[k];
             }
         } else {
-            // True stereo: 4-channel matrix [LL, LR, RL, RR]
-            const auto& hLL = irPart_[0][p];
-            const auto& hLR = irPart_[1][p];
-            const auto& hRL = irPart_[2][p];
-            const auto& hRR = irPart_[3][p];
+            const std::complex<double>* hLL = ir.irSlab.data() + p * kFreqBins;
+            const std::complex<double>* hLR = ir.irSlab.data() + (parts + p) * kFreqBins;
+            const std::complex<double>* hRL = ir.irSlab.data() + (2 * parts + p) * kFreqBins;
+            const std::complex<double>* hRR = ir.irSlab.data() + (3 * parts + p) * kFreqBins;
             for (size_t k = 0; k < kFreqBins; ++k) {
                 accL_[k] += xL[k] * hLL[k] + xR[k] * hRL[k];
                 accR_[k] += xL[k] * hLR[k] + xR[k] * hRR[k];
@@ -305,7 +465,6 @@ void Convolver64::processBlock() {
         }
     }
 
-    // 3. Inverse FFT & keep valid second half (overlap-save)
     for (size_t k = 0; k < kFreqBins; ++k) {
         freqBuf[k][0] = accL_[k].real();
         freqBuf[k][1] = accL_[k].imag();
@@ -320,28 +479,31 @@ void Convolver64::processBlock() {
     fftw_execute(static_cast<fftw_plan>(invPlan_));
     std::memcpy(wetOutR_.data(), fftTime_ + kBlockSize, kBlockSize * sizeof(double));
 
-    // Shift overlap history left by kBlockSize
     std::memmove(inBufL_.data(), inBufL_.data() + kBlockSize, kBlockSize * sizeof(double));
     std::memmove(inBufR_.data(), inBufR_.data() + kBlockSize, kBlockSize * sizeof(double));
-    fdlPos_ = (fdlPos_ + 1) % numPartitions_;
+    fdlPos_ = (fdlPos_ + 1) % parts;
 }
 
 void Convolver64::process(double* interleaved, size_t frames, uint32_t channels) {
-    if (!isActive() || !interleaved || frames == 0 || channels == 0) return;
+    if (!enabled_ || !interleaved || frames == 0 || channels == 0) return;
+    auto ir = activeIr_.load(std::memory_order_acquire);
+    if (!ir || !ir->info.loaded || ir->numPartitions == 0) return;
 
-    const double wet = wet_ * preampLinear_;
-    const double dry = dry_;
+    const double k = (mixSlewCoeff_ > 0.0) ? (1.0 - mixSlewCoeff_) : 1.0;
 
     for (size_t i = 0; i < frames; ++i) {
+        currentWet_ += (targetWet_ - currentWet_) * k;
+        preampLinear_ += (targetPreampLinear_ - preampLinear_) * k;
+        const double wet = currentWet_ * preampLinear_;
+        const double dry = 1.0 - currentWet_;
+
         double* f = interleaved + i * channels;
         const double inL = f[0];
         const double inR = (channels >= 2) ? f[1] : f[0];
 
-        // Emit delayed dry + wet from previously computed block
         const double outL = dryDelayL_[hopPos_] * dry + wetOutL_[hopPos_] * wet;
         const double outR = dryDelayR_[hopPos_] * dry + wetOutR_[hopPos_] * wet;
 
-        // Store incoming sample into second half of overlap-save input buffer & dry delay line
         inBufL_[kBlockSize + hopPos_] = inL;
         inBufR_[kBlockSize + hopPos_] = inR;
         dryDelayL_[hopPos_] = inL;
@@ -352,7 +514,7 @@ void Convolver64::process(double* interleaved, size_t frames, uint32_t channels)
 
         if (++hopPos_ >= kBlockSize) {
             hopPos_ = 0;
-            processBlock();
+            processBlock(*ir);
         }
     }
 }

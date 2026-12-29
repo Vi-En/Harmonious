@@ -41,12 +41,14 @@ void EqCurveWidget::setEqConfig(const ParametricEqConfig& cfg, uint32_t sampleRa
         selectedBand_ = static_cast<int>(config_.bands.size()) - 1;
     }
     eq_.configure(config_, sampleRate_, 2);
+    curveCacheDirty_ = true;
     update();
 }
 
 void EqCurveWidget::setSelectedBand(int index) {
     if (selectedBand_ != index) {
         selectedBand_ = index;
+        curveCacheDirty_ = true;
         update();
     }
 }
@@ -54,6 +56,10 @@ void EqCurveWidget::setSelectedBand(int index) {
 void EqCurveWidget::setSpectrum(const std::array<float, kSpectrumBins>& binsDb) {
     targetSpec_ = binsDb;
     if (MotionClock::instantMode()) {
+        if (animSub_ != 0) {
+            MotionClock::instance().unsubscribe(animSub_);
+            animSub_ = 0;
+        }
         smoothSpec_ = binsDb;
         update();
         return;
@@ -71,6 +77,7 @@ void EqCurveWidget::startAnim() {
             const float tv = targetSpec_[i];
             smoothSpec_[i] += (tv - smoothSpec_[i]) * (tv > smoothSpec_[i] ? atk : rel);
             if (std::abs(tv - smoothSpec_[i]) > 0.35f) alive = true;
+            else smoothSpec_[i] = tv;
         }
         update();
         if (!alive) animSub_ = 0;
@@ -81,6 +88,7 @@ void EqCurveWidget::startAnim() {
 void EqCurveWidget::resizeEvent(QResizeEvent* event) {
     QWidget::resizeEvent(event);
     cacheDirty_ = true;
+    curveCacheDirty_ = true;
 }
 
 QRectF EqCurveWidget::plotRect() const {
@@ -174,12 +182,127 @@ void EqCurveWidget::rebuildGridCache() {
     cachedDpr_ = dpr;
     cachedTheme_ = currentTheme();
     cacheDirty_ = false;
+    curveCacheDirty_ = true;
+}
+
+void EqCurveWidget::rebuildCurveCache() {
+    const double dpr = devicePixelRatioF();
+    const QSize logical = size();
+    if (logical.width() <= 4 || logical.height() <= 4) return;
+
+    const QSize phys(std::max(1, static_cast<int>(std::ceil(logical.width() * dpr))),
+                     std::max(1, static_cast<int>(std::ceil(logical.height() * dpr))));
+    curveCache_ = QPixmap(phys);
+    curveCache_.setDevicePixelRatio(dpr);
+    curveCache_.fill(Qt::transparent);
+
+    QPainter p(&curveCache_);
+    p.setRenderHint(QPainter::Antialiasing, true);
+
+    const auto& pal = themePalette();
+    const QRectF r = plotRect();
+    const double y0 = dbToY(0.0);
+
+    // Subtle Preamp headroom reference line (separate from filter transfer curve so nodes stay pinned!)
+    if (std::abs(config_.preampDb) > 0.05) {
+        const double py = dbToY(config_.preampDb);
+        p.setPen(QPen(QColor(255, 255, 255, 72), 1.0, Qt::DotLine));
+        p.drawLine(QPointF(r.left(), py), QPointF(r.right(), py));
+        p.setFont(makeMonoFont(8, false));
+        p.setPen(QColor(255, 255, 255, 110));
+        const QString preTxt = QString("PREAMP %1%2 dB")
+            .arg(config_.preampDb > 0 ? "+" : "")
+            .arg(config_.preampDb, 0, 'f', 1);
+        p.drawText(QRectF(r.left() + 6, py > r.top() + 14 ? py - 13 : py + 2, 140, 12),
+                   Qt::AlignLeft | Qt::AlignVCenter, preTxt);
+    }
+
+    // Selected band dashed curve (filter transfer anchored at 0 dB)
+    if (selectedBand_ >= 0 && selectedBand_ < static_cast<int>(config_.bands.size())) {
+        QPainterPath bandPath;
+        const int steps = std::max(160, static_cast<int>(r.width() * 0.5));
+        for (int i = 0; i <= steps; ++i) {
+            const double x = r.left() + (static_cast<double>(i) / steps) * r.width();
+            const double f = xToFreq(x);
+            const double db = eq_.bandMagnitudeDb(static_cast<size_t>(selectedBand_), f, sampleRate_);
+            const double y = dbToY(db);
+            if (i == 0) bandPath.moveTo(x, y);
+            else bandPath.lineTo(x, y);
+        }
+        QColor selFill = pal.accent;
+        selFill.setAlpha(22);
+        QPainterPath bandFill = bandPath;
+        bandFill.lineTo(r.right(), y0);
+        bandFill.lineTo(r.left(), y0);
+        bandFill.closeSubpath();
+        p.fillPath(bandFill, selFill);
+        QColor selStroke = pal.accent;
+        selStroke.setAlpha(155);
+        p.setPen(QPen(selStroke, 1.3, Qt::DashLine));
+        p.drawPath(bandPath);
+    }
+
+    // Composite 64-bit EQ transfer curves (anchored at 0 dB — preamp never detaches nodes!)
+    const int steps = std::max(200, static_cast<int>(r.width() * 0.6));
+    if (eq_.hasDistinctChannelBands()) {
+        // Distinct L / R channel curves
+        QPainterPath pathL, pathR;
+        for (int i = 0; i <= steps; ++i) {
+            const double x = r.left() + (static_cast<double>(i) / steps) * r.width();
+            const double f = xToFreq(x);
+            const double yL = dbToY(eq_.compositeMagnitudeDbForChannel(f, sampleRate_, 0));
+            const double yR = dbToY(eq_.compositeMagnitudeDbForChannel(f, sampleRate_, 1));
+            if (i == 0) {
+                pathL.moveTo(x, yL);
+                pathR.moveTo(x, yR);
+            } else {
+                pathL.lineTo(x, yL);
+                pathR.lineTo(x, yR);
+            }
+        }
+        const QColor colL = config_.enabled ? pal.accent : QColor(255, 255, 255, 110);
+        const QColor colR = config_.enabled ? QColor("#6BA3D6") : QColor(255, 255, 255, 80);
+        p.setPen(QPen(colL, 2.0, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+        p.drawPath(pathL);
+        p.setPen(QPen(colR, 1.8, Qt::DashLine, Qt::RoundCap, Qt::RoundJoin));
+        p.drawPath(pathR);
+    } else {
+        QPainterPath curvePath, fillPath;
+        for (int i = 0; i <= steps; ++i) {
+            const double x = r.left() + (static_cast<double>(i) / steps) * r.width();
+            const double f = xToFreq(x);
+            const double db = eq_.compositeMagnitudeDbForChannel(f, sampleRate_, 0);
+            const double y = dbToY(db);
+            if (i == 0) {
+                curvePath.moveTo(x, y);
+                fillPath.moveTo(x, y0);
+                fillPath.lineTo(x, y);
+            } else {
+                curvePath.lineTo(x, y);
+                fillPath.lineTo(x, y);
+            }
+        }
+        fillPath.lineTo(r.right(), y0);
+        fillPath.closeSubpath();
+
+        const QColor curveCol = config_.enabled ? pal.accent : QColor(255, 255, 255, 110);
+        QColor fillCol = curveCol;
+        fillCol.setAlpha(config_.enabled ? 36 : 14);
+        p.fillPath(fillPath, fillCol);
+        p.setPen(QPen(curveCol, 2.2, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+        p.drawPath(curvePath);
+    }
+
+    curveCacheDirty_ = false;
 }
 
 void EqCurveWidget::paintEvent(QPaintEvent*) {
     if (cacheDirty_ || cachedSize_ != size() || std::abs(cachedDpr_ - devicePixelRatioF()) > 0.01
         || cachedTheme_ != currentTheme()) {
         rebuildGridCache();
+    }
+    if (curveCacheDirty_) {
+        rebuildCurveCache();
     }
 
     QPainter p(this);
@@ -222,59 +345,10 @@ void EqCurveWidget::paintEvent(QPaintEvent*) {
     p.setPen(QPen(QColor(255, 255, 255, 42), 1.0));
     p.drawPath(specTrace);
 
-    // 3. Selected band dashed curve
-    if (selectedBand_ >= 0 && selectedBand_ < static_cast<int>(config_.bands.size())) {
-        QPainterPath bandPath;
-        const int steps = std::max(140, static_cast<int>(r.width() * 0.5));
-        for (int i = 0; i <= steps; ++i) {
-            const double x = r.left() + (static_cast<double>(i) / steps) * r.width();
-            const double f = xToFreq(x);
-            const double db = eq_.bandMagnitudeDb(static_cast<size_t>(selectedBand_), f, sampleRate_);
-            const double y = dbToY(db);
-            if (i == 0) bandPath.moveTo(x, y);
-            else bandPath.lineTo(x, y);
-        }
-        QColor selFill = pal.accent;
-        selFill.setAlpha(22);
-        QPainterPath bandFill = bandPath;
-        bandFill.lineTo(r.right(), dbToY(0.0));
-        bandFill.lineTo(r.left(), dbToY(0.0));
-        bandFill.closeSubpath();
-        p.fillPath(bandFill, selFill);
-        QColor selStroke = pal.accent;
-        selStroke.setAlpha(155);
-        p.setPen(QPen(selStroke, 1.3, Qt::DashLine));
-        p.drawPath(bandPath);
+    // 3 & 4. Cached static selected-band + composite EQ transfer curve (zero biquad math per spectrum tick)
+    if (!curveCache_.isNull()) {
+        p.drawPixmap(0, 0, curveCache_);
     }
-
-    // 4. Composite 64-bit EQ response curve
-    QPainterPath curvePath;
-    QPainterPath fillPath;
-    const double y0 = dbToY(0.0);
-    const int steps = std::max(180, static_cast<int>(r.width() * 0.6));
-    for (int i = 0; i <= steps; ++i) {
-        const double x = r.left() + (static_cast<double>(i) / steps) * r.width();
-        const double f = xToFreq(x);
-        const double db = eq_.compositeMagnitudeDb(f, sampleRate_);
-        const double y = dbToY(db);
-        if (i == 0) {
-            curvePath.moveTo(x, y);
-            fillPath.moveTo(x, y0);
-            fillPath.lineTo(x, y);
-        } else {
-            curvePath.lineTo(x, y);
-            fillPath.lineTo(x, y);
-        }
-    }
-    fillPath.lineTo(r.right(), y0);
-    fillPath.closeSubpath();
-
-    const QColor curveCol = config_.enabled ? pal.accent : QColor(255, 255, 255, 110);
-    QColor fillCol = curveCol;
-    fillCol.setAlpha(config_.enabled ? 36 : 14);
-    p.fillPath(fillPath, fillCol);
-    p.setPen(QPen(curveCol, 2.2, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
-    p.drawPath(curvePath);
 
     // 5. Band nodes with spring hover halo & numbered selected pill
     p.setFont(makeMonoFont(9, true));
@@ -366,6 +440,7 @@ void EqCurveWidget::mouseMoveEvent(QMouseEvent* event) {
         b.freqHz = std::round(xToFreq(event->position().x()) * 10.0) / 10.0;
         b.gainDb = std::round(yToDb(event->position().y()) * 20.0) / 20.0;
         eq_.configure(config_, sampleRate_, 2);
+        curveCacheDirty_ = true;
         emit eqChanged(config_);
         update();
     } else {
@@ -408,6 +483,7 @@ void EqCurveWidget::mouseDoubleClickEvent(QMouseEvent* event) {
     config_.enabled = true;
     selectedBand_ = static_cast<int>(config_.bands.size()) - 1;
     eq_.configure(config_, sampleRate_, 2);
+    curveCacheDirty_ = true;
     emit bandSelected(selectedBand_);
     emit eqChanged(config_);
     update();
@@ -420,6 +496,7 @@ void EqCurveWidget::wheelEvent(QWheelEvent* event) {
     const double delta = event->angleDelta().y() > 0 ? 1.12 : (1.0 / 1.12);
     config_.bands[idx].q = std::clamp(config_.bands[idx].q * delta, 0.05, 25.0);
     eq_.configure(config_, sampleRate_, 2);
+    curveCacheDirty_ = true;
     emit eqChanged(config_);
     update();
     event->accept();
@@ -459,6 +536,7 @@ void EqCurveWidget::contextMenuEvent(QContextMenuEvent* event) {
         }
     }
     eq_.configure(config_, sampleRate_, 2);
+    curveCacheDirty_ = true;
     emit eqChanged(config_);
     update();
 }

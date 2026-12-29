@@ -7,6 +7,8 @@
 #include "harmonious/dsp/AutoEqParser.h"
 #include "harmonious/dsp/ParametricEq.h"
 
+#include <QComboBox>
+#include <QCompleter>
 #include <QDir>
 #include <QFile>
 #include <QFileDialog>
@@ -459,9 +461,27 @@ void SoundCalibrationWidget::buildSetupPage() {
     });
 
     headphoneCombo_ = new QComboBox();
+    headphoneCombo_->setEditable(true);
+    headphoneCombo_->setInsertPolicy(QComboBox::NoInsert);
     for (const auto& p : AutoEqParser::builtinPresets()) {
         headphoneCombo_->addItem(QString::fromStdString(p.name));
     }
+    if (auto* comp = new QCompleter(headphoneCombo_->model(), headphoneCombo_)) {
+        comp->setFilterMode(Qt::MatchContains);
+        comp->setCaseSensitivity(Qt::CaseInsensitive);
+        comp->setCompletionMode(QCompleter::PopupCompletion);
+        headphoneCombo_->setCompleter(comp);
+    }
+    // Prevent double-Harman boost: auto-select Flat / 0 dB Delta target when a Harman-compensated preset is chosen.
+    connect(headphoneCombo_, qOverload<int>(&QComboBox::currentIndexChanged), this, [this](int) {
+        const QString hpName = headphoneCombo_->currentText();
+        if (hpName.contains("Harman", Qt::CaseInsensitive) && targetCombo_->currentIndex() != 0) {
+            targetCombo_->setCurrentIndex(0);
+            targetDescLabel_->setText(
+                "Auto-set to 0 dB Delta (Flat) because the selected AutoEQ preset already targets Harman — "
+                "avoids double-counting bass boost.");
+        }
+    });
     targetGrid->addWidget(targetCombo_, 1, 0);
     targetGrid->addWidget(headphoneCombo_, 1, 1);
     targetGrid->addWidget(targetDescLabel_, 2, 0, 1, 2);
@@ -895,13 +915,13 @@ ParametricEqConfig SoundCalibrationWidget::buildCandidateEq(int activeStage, dou
     eq.enabled = true;
     eq.graphicMode = false;
     const int count = static_cast<int>(activeStages_.size());
+    // Always keep fixed band slots (0.0 dB when neutral) so blind A/Neutral/B toggling
+    // never changes eq.bands.size() and causes zero filter-state reset clicks.
     for (int s = 0; s < activeStage && s < count; ++s) {
-        if (std::abs(bandAccumDb_[s]) > 0.1) {
-            eq.bands.push_back({true, activeStages_[s].type, activeStages_[s].freqHz,
-                                bandAccumDb_[s], activeStages_[s].q, EqChannel::Stereo});
-        }
+        eq.bands.push_back({true, activeStages_[s].type, activeStages_[s].freqHz,
+                            bandAccumDb_[s], activeStages_[s].q, EqChannel::Stereo});
     }
-    if (activeStage >= 0 && activeStage < count && std::abs(trialTotalDb) > 0.05) {
+    if (activeStage >= 0 && activeStage < count) {
         eq.bands.push_back({true, activeStages_[activeStage].type, activeStages_[activeStage].freqHz,
                             trialTotalDb, activeStages_[activeStage].q, EqChannel::Stereo});
     }
@@ -1058,16 +1078,29 @@ void SoundCalibrationWidget::applyTestChoice(int choice) {
 }
 
 void SoundCalibrationWidget::stepBackStage() {
+    auto deltaForRound = [&](int stIdx, int rIdx) -> double {
+        if (rIdx == 0) return 3.5;
+        if (rIdx == 1) return (stageRoundDir_[stIdx][0] == 0 ? 1.5 : 1.75);
+        return 0.75;
+    };
+    const int maxRounds = studioMode_ ? 3 : 2;
     if (subRound_ > 0) {
         --subRound_;
+        // Preserve prior rounds' contributions — undo only the stepped-back round.
+        const double undone = static_cast<double>(stageRoundDir_[stageIdx_][subRound_])
+                            * deltaForRound(stageIdx_, subRound_);
+        bandAccumDb_[stageIdx_] -= undone;
+        stageRoundDir_[stageIdx_][subRound_] = 0;
     } else if (stageIdx_ > 0) {
         --stageIdx_;
-        subRound_ = 0;
+        subRound_ = maxRounds - 1;
+        const double undone = static_cast<double>(stageRoundDir_[stageIdx_][subRound_])
+                            * deltaForRound(stageIdx_, subRound_);
+        bandAccumDb_[stageIdx_] -= undone;
+        stageRoundDir_[stageIdx_][subRound_] = 0;
     } else {
         return;
     }
-    bandAccumDb_[stageIdx_] = 0.0;
-    stageRoundDir_[stageIdx_] = {0, 0, 0};
     listeningChoice_ = 1;
     optNBtn_->setChecked(true);
     optABtn_->setChecked(false);
@@ -1095,22 +1128,30 @@ void SoundCalibrationWidget::rebuildScaledResult(bool emitPreview) {
     const auto targets = CalibrationMath::targetCurves();
     const int tidx = std::clamp(targetCombo_->currentIndex(), 0, static_cast<int>(targets.size()) - 1);
 
+    // First build the complete composite result EQ so column 5 reports true evaluated magnitude.
     for (int s = 0; s < count; ++s) {
         const auto& st = activeStages_[s];
         const double personal = std::clamp(bandAccumDb_[s], -6.5, 6.5) * strengthScale_;
-        double targetAtF = 0.0;
-        if (!targets[tidx].bands.empty()) {
-            ParametricEq tgtEq;
-            ParametricEqConfig tc;
-            tc.enabled = true;
-            tc.bands = targets[tidx].bands;
-            tgtEq.configure(tc, 48000, 2);
-            targetAtF = tgtEq.compositeMagnitudeDb(st.freqHz, 48000.0);
-        }
         if (std::abs(personal) > 0.05) {
             resultEq_.bands.push_back({true, st.type, st.freqHz, personal, st.q, EqChannel::Stereo});
         }
-        const double composite = targetAtF + personal;
+    }
+    ParametricEq evalEq;
+    evalEq.configure(resultEq_, 48000, 2);
+
+    ParametricEq tgtEq;
+    if (!targets[tidx].bands.empty()) {
+        ParametricEqConfig tc;
+        tc.enabled = true;
+        tc.bands = targets[tidx].bands;
+        tgtEq.configure(tc, 48000, 2);
+    }
+
+    for (int s = 0; s < count; ++s) {
+        const auto& st = activeStages_[s];
+        const double personal = std::clamp(bandAccumDb_[s], -6.5, 6.5) * strengthScale_;
+        const double targetAtF = targets[tidx].bands.empty() ? 0.0 : tgtEq.compositeMagnitudeDbForChannel(st.freqHz, 48000.0, 0);
+        const double composite = evalEq.compositeMagnitudeDbForChannel(st.freqHz, 48000.0, 0);
 
         auto setCell = [&](int col, const QString& text, bool mono = false) {
             auto* it = new QTableWidgetItem(text);

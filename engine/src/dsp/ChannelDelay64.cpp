@@ -14,10 +14,11 @@ void ChannelDelay64::configure(const ChannelDelayConfig& config, uint32_t sample
 
     delaySamplesL_ = msL * 0.001 * sr;
     delaySamplesR_ = msR * 0.001 * sr;
-    const size_t maxDel = static_cast<size_t>(std::ceil(std::max(delaySamplesL_, delaySamplesR_))) + 4;
-    if (ringL_.size() < maxDel) {
-        ringL_.assign(maxDel, 0.0);
-        ringR_.assign(maxDel, 0.0);
+    // Pre-allocate full 50 ms max delay capacity once per sample rate so dragging knobs never wipes audio.
+    const size_t maxCap = static_cast<size_t>(std::ceil(0.050 * sr)) + 8;
+    if (ringL_.size() < maxCap) {
+        ringL_.assign(maxCap, 0.0);
+        ringR_.assign(maxCap, 0.0);
         writePos_ = 0;
     }
 }

@@ -3,6 +3,7 @@
 #include "ModuleManager.h"
 #include "Motion.h"
 #include "SegmentedSwitchWidget.h"
+#include "TactileToggleWidget.h"
 #include "Theme.h"
 
 #include <QCoreApplication>
@@ -51,6 +52,10 @@ SoulseekWidget::SoulseekWidget(ModuleManager* modules, QWidget* parent)
     : QWidget(parent), modules_(modules) {
     downloadDir_ = QStandardPaths::writableLocation(QStandardPaths::MusicLocation);
     if (downloadDir_.isEmpty()) downloadDir_ = QDir::homePath() + "/Music";
+    searchDebounceTimer_ = new QTimer(this);
+    searchDebounceTimer_->setSingleShot(true);
+    searchDebounceTimer_->setInterval(180);
+    connect(searchDebounceTimer_, &QTimer::timeout, this, &SoulseekWidget::applyFilterAndPopulate);
 
     auto* root = new QVBoxLayout(this);
     root->setContentsMargins(0, 0, 0, 0);
@@ -215,6 +220,14 @@ SoulseekWidget::SoulseekWidget(ModuleManager* modules, QWidget* parent)
             });
             sRow->addWidget(filterSeg_);
 
+            freeSlotTog_ = new TactileToggleWidget("Free Slots");
+            freeSlotTog_->setToolTip("Show only peers with an immediately free upload slot");
+            connect(freeSlotTog_, &TactileToggleWidget::toggled, this, [this](bool on) {
+                freeSlotsOnly_ = on;
+                applyFilterAndPopulate();
+            });
+            sRow->addWidget(freeSlotTog_);
+
             auto* searchBtn = new IconButton(IconId::Search, "Search", IconButton::Style::Tonal);
             searchBtn->setFixedHeight(32);
             searchBtn->setIconSizePx(14);
@@ -258,11 +271,13 @@ SoulseekWidget::SoulseekWidget(ModuleManager* modules, QWidget* parent)
                 if (hitIdx < 0 || hitIdx >= static_cast<int>(shownHits_.size())) return;
                 const SearchHit h = shownHits_[hitIdx];
                 QMenu menu(this);
-                QAction* dlAct = menu.addAction("Download");
+                QAction* dlAct = menu.addAction("Download Selected");
+                QAction* dlFldAct = menu.addAction("Download Entire Folder");
                 QAction* brAct = menu.addAction("Browse User's Files");
                 QAction* wlAct = menu.addAction("Add Query to Wishlist");
                 QAction* ch = menu.exec(resultsTable_->viewport()->mapToGlobal(pos));
                 if (ch == dlAct) enqueueSelected();
+                else if (ch == dlFldAct) enqueueFolderForHit(h);
                 else if (ch == brAct) {
                     browseUserEdit_->setText(h.user);
                     modeTabs_->setCurrentIndex(3);
@@ -318,13 +333,14 @@ SoulseekWidget::SoulseekWidget(ModuleManager* modules, QWidget* parent)
             dHdr->addWidget(clearBtn);
             dLay->addLayout(dHdr);
 
-            downloadsTable_ = new QTableWidget(0, 5);
-            downloadsTable_->setHorizontalHeaderLabels({"FILE", "USER", "STATUS", "PROGRESS", "SPEED"});
+            downloadsTable_ = new QTableWidget(0, 6);
+            downloadsTable_->setHorizontalHeaderLabels({"FILE", "USER", "STATUS", "PROGRESS", "SPEED", "ETA"});
             downloadsTable_->horizontalHeader()->setSectionResizeMode(0, QHeaderView::Stretch);
             downloadsTable_->horizontalHeader()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
             downloadsTable_->horizontalHeader()->setSectionResizeMode(2, QHeaderView::ResizeToContents);
             downloadsTable_->horizontalHeader()->setSectionResizeMode(3, QHeaderView::ResizeToContents);
             downloadsTable_->horizontalHeader()->setSectionResizeMode(4, QHeaderView::ResizeToContents);
+            downloadsTable_->horizontalHeader()->setSectionResizeMode(5, QHeaderView::ResizeToContents);
             downloadsTable_->setSelectionBehavior(QAbstractItemView::SelectRows);
             downloadsTable_->setEditTriggers(QAbstractItemView::NoEditTriggers);
             downloadsTable_->setShowGrid(false);
@@ -341,13 +357,14 @@ SoulseekWidget::SoulseekWidget(ModuleManager* modules, QWidget* parent)
             uTitle->setObjectName("sectionLabel");
             uLay->addWidget(uTitle);
 
-            uploadsTable_ = new QTableWidget(0, 5);
-            uploadsTable_->setHorizontalHeaderLabels({"FILE", "USER", "STATUS", "PROGRESS", "SPEED"});
+            uploadsTable_ = new QTableWidget(0, 6);
+            uploadsTable_->setHorizontalHeaderLabels({"FILE", "USER", "STATUS", "PROGRESS", "SPEED", "ETA"});
             uploadsTable_->horizontalHeader()->setSectionResizeMode(0, QHeaderView::Stretch);
             uploadsTable_->horizontalHeader()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
             uploadsTable_->horizontalHeader()->setSectionResizeMode(2, QHeaderView::ResizeToContents);
             uploadsTable_->horizontalHeader()->setSectionResizeMode(3, QHeaderView::ResizeToContents);
             uploadsTable_->horizontalHeader()->setSectionResizeMode(4, QHeaderView::ResizeToContents);
+            uploadsTable_->horizontalHeader()->setSectionResizeMode(5, QHeaderView::ResizeToContents);
             uploadsTable_->setSelectionBehavior(QAbstractItemView::SelectRows);
             uploadsTable_->setEditTriggers(QAbstractItemView::NoEditTriggers);
             uploadsTable_->setShowGrid(false);
@@ -507,7 +524,19 @@ SoulseekWidget::SoulseekWidget(ModuleManager* modules, QWidget* parent)
             browseTable_->verticalHeader()->setVisible(false);
             browseTable_->verticalHeader()->setDefaultSectionSize(30);
             SmoothScrollFilter::attach(browseTable_);
+            browseTable_->setContextMenuPolicy(Qt::CustomContextMenu);
             connect(browseTable_, &QTableWidget::cellDoubleClicked, this, [this](int, int) { enqueueBrowseSelected(); });
+            connect(browseTable_, &QTableWidget::customContextMenuRequested, this, [this](const QPoint& pos) {
+                const int row = browseTable_->rowAt(pos.y());
+                if (row < 0 || row >= static_cast<int>(browsedFiles_.size())) return;
+                const QString folder = browsedFiles_[row].folder;
+                QMenu menu(this);
+                QAction* dlAct = menu.addAction("Download Selected");
+                QAction* fldAct = menu.addAction("Download Entire Folder");
+                QAction* ch = menu.exec(browseTable_->viewport()->mapToGlobal(pos));
+                if (ch == dlAct) enqueueBrowseSelected();
+                else if (ch == fldAct) enqueueBrowseFolder(folder);
+            });
             bLay->addWidget(browseTable_, 1);
 
             split->addWidget(sWrap);
@@ -606,7 +635,11 @@ void SoulseekWidget::ensureBridgeRunning() {
 }
 
 void SoulseekWidget::sendJson(const QByteArray& line) {
-    if (!bridge_ || bridge_->state() != QProcess::Running) return;
+    // Queue outgoing JSON commands until the Python bridge emits {"event":"ready"} (fixes first-click Connect drop!).
+    if (!bridge_ || bridge_->state() != QProcess::Running || !bridgeReady_) {
+        pendingCmds_.append(line);
+        return;
+    }
     bridge_->write(line + "\n");
 }
 
@@ -683,6 +716,7 @@ void SoulseekWidget::applyFilterAndPopulate() {
         if (filterMode_ == 1 && h.ext != "flac") continue;
         if (filterMode_ == 2 && !(h.bitDepth >= 24 || h.sampleRate > 48000)) continue;
         if (filterMode_ == 3 && !(h.ext == "mp3" && h.bitrate >= 320)) continue;
+        if (freeSlotsOnly_ && !h.freeSlot) continue;
         shownHits_.push_back(h);
     }
 
@@ -731,6 +765,52 @@ void SoulseekWidget::enqueueSelected() {
     if (queued > 0) noticeLabel_->setText(QString("Queued %1 download(s).").arg(queued));
 }
 
+void SoulseekWidget::enqueueFolderForHit(const SearchHit& hit) {
+    auto remoteDirOf = [](const QString& vp) {
+        const int bs = vp.lastIndexOf('\\');
+        const int fs = vp.lastIndexOf('/');
+        const int cut = std::max(bs, fs);
+        return cut >= 0 ? vp.left(cut) : QString();
+    };
+    const QString targetDir = remoteDirOf(hit.virtualPath);
+    QJsonArray files;
+    for (const auto& h : allHits_) {
+        if (h.user == hit.user && remoteDirOf(h.virtualPath) == targetDir) {
+            files.append(QJsonObject{{"virtual_path", h.virtualPath}, {"size", static_cast<qint64>(h.sizeBytes)}});
+        }
+    }
+    if (files.isEmpty()) return;
+    QJsonObject obj{
+        {"cmd", "download_folder"},
+        {"user", hit.user},
+        {"subfolder", targetDir},
+        {"files", files},
+        {"download_dir", downloadDir_}
+    };
+    sendJson(QJsonDocument(obj).toJson(QJsonDocument::Compact));
+    noticeLabel_->setText(QString("Queued folder (%1 files) from %2.").arg(files.size()).arg(hit.user));
+}
+
+void SoulseekWidget::enqueueBrowseFolder(const QString& folder) {
+    if (browsedUser_.isEmpty() || folder.isEmpty()) return;
+    QJsonArray files;
+    for (const auto& bf : browsedFiles_) {
+        if (bf.folder == folder) {
+            files.append(QJsonObject{{"virtual_path", bf.virtualPath}, {"size", static_cast<qint64>(bf.sizeBytes)}});
+        }
+    }
+    if (files.isEmpty()) return;
+    QJsonObject obj{
+        {"cmd", "download_folder"},
+        {"user", browsedUser_},
+        {"subfolder", folder},
+        {"files", files},
+        {"download_dir", downloadDir_}
+    };
+    sendJson(QJsonDocument(obj).toJson(QJsonDocument::Compact));
+    browseStatusLabel_->setText(QString("Queued folder (%1 files).").arg(files.size()));
+}
+
 void SoulseekWidget::enqueueBrowseSelected() {
     auto* sm = browseTable_->selectionModel();
     if (!sm || browsedUser_.isEmpty()) return;
@@ -768,6 +848,14 @@ void SoulseekWidget::updateTransferTable(QTableWidget* table, const std::vector<
         auto* spItem = new QTableWidgetItem(tr.speed > 0 ? QString("%1 KB/s").arg(tr.speed / 1024) : "—");
         spItem->setFont(makeMonoFont(11, false));
         table->setItem(i, 4, spItem);
+        QString etaStr = QStringLiteral("—");
+        if (tr.speed > 0 && tr.total > tr.current) {
+            const int64_t secs = (tr.total - tr.current) / tr.speed;
+            etaStr = QString("%1:%2").arg(secs / 60).arg(secs % 60, 2, 10, QLatin1Char('0'));
+        }
+        auto* etaItem = new QTableWidgetItem(etaStr);
+        etaItem->setFont(makeMonoFont(11, false));
+        table->setItem(i, 5, etaItem);
     }
 }
 
@@ -805,6 +893,13 @@ void SoulseekWidget::handleBridgeLine(const QByteArray& line) {
 
     if (ev == "ready") {
         bridgeReady_ = true;
+        // Flush any commands queued while QProcess/Python was initializing (e.g. first-click Connect).
+        while (!pendingCmds_.isEmpty()) {
+            const QByteArray cmd = pendingCmds_.takeFirst();
+            if (bridge_ && bridge_->state() == QProcess::Running) {
+                bridge_->write(cmd + "\n");
+            }
+        }
         return;
     }
     if (ev == "error") {
@@ -835,7 +930,8 @@ void SoulseekWidget::handleBridgeLine(const QByteArray& line) {
         h.speed = o["speed"].toInt(0);
         h.freeSlot = o["free_slot"].toBool(false);
         allHits_.push_back(std::move(h));
-        if (allHits_.size() <= 80 || allHits_.size() % 20 == 0) applyFilterAndPopulate();
+        if (allHits_.size() <= 40) applyFilterAndPopulate();
+        else if (searchDebounceTimer_ && !searchDebounceTimer_->isActive()) searchDebounceTimer_->start();
         return;
     }
     auto upsertTransfer = [](std::vector<TransferRow>& list, const QJsonObject& obj) {

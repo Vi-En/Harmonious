@@ -95,7 +95,12 @@ struct StreamFormat {
     std::string codecName;
     int64_t bitrate = 0;
     bool isDsd = false;
+    uint32_t significantBits = 0; // Hardware msbits (e.g. 24 on 24-in-32 S32_LE UAC2 DACs); 0 -> bitsPerSample
 
+    uint32_t effectiveBits() const {
+        if (significantBits > 0) return significantBits;
+        return bitsPerSample > 0 ? bitsPerSample : sampleFormatBitDepth(sampleFormat);
+    }
     bool isValid() const { return sampleRate > 0 && channels > 0; }
     bool isHiRes() const { return sampleRate > 48000 || bitsPerSample > 16 || isDsd; }
 
@@ -134,6 +139,13 @@ struct SignalPathSnapshot {
     bool bitPerfectActive = false;
     std::string outputBackend;
     std::string outputDevice;
+    std::string dacModel;
+    std::string dacChip;
+    std::string mixerControlName;
+    bool hardwareVolumeActive = false;
+    double hardwareVolumeDb = 0.0;
+    double latencyMs = 0.0;
+    uint64_t xruns = 0;
     std::vector<SignalPathStage> stages;
 };
 

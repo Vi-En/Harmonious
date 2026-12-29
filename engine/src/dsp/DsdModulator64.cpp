@@ -118,8 +118,9 @@ size_t DsdModulator64::processAndPack(const double* in, size_t inFrames, std::ve
 
             for (uint32_t c = 0; c < ch; ++c) {
                 const double s = std::clamp(src[i * ch + c] * g, -0.95, 0.95);
-                // 16 bits = 2 PDM bytes per stage frame
-                const uint8_t bHi = modulateSampleToByte(s, c);
+                // 16 bits = 2 PDM bytes linearly interpolated across the entire 16-bit frame
+                const double mid = 0.5 * (prevSample_[c] + s);
+                const uint8_t bHi = modulateSampleToByte(mid, c);
                 const uint8_t bLo = modulateSampleToByte(s, c);
 
                 const size_t idx = (i * ch + c) * bps;
@@ -146,7 +147,8 @@ size_t DsdModulator64::processAndPack(const double* in, size_t inFrames, std::ve
     for (size_t i = 0; i < addedFrames; ++i) {
         for (uint32_t c = 0; c < ch; ++c) {
             const double s = std::clamp(src[i * ch + c] * g, -0.95, 0.95);
-            bitAccum_[prevBytes + (i * ch + c) * 2 + 0] = modulateSampleToByte(s, c);
+            const double mid = 0.5 * (prevSample_[c] + s);
+            bitAccum_[prevBytes + (i * ch + c) * 2 + 0] = modulateSampleToByte(mid, c);
             bitAccum_[prevBytes + (i * ch + c) * 2 + 1] = modulateSampleToByte(s, c);
         }
     }

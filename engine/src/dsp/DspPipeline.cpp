@@ -14,6 +14,98 @@ inline double dbToLinear(double db) {
 inline float linearToDbF(double lin) {
     return static_cast<float>(20.0 * std::log10(std::max(lin, 1e-6)));
 }
+
+bool isLossyCodec(const std::string& codecName) {
+    static constexpr const char* kLossy[] = {
+        "mp3", "mp2", "mp1", "aac", "vorbis", "opus",
+        "wmav1", "wmav2", "wmapro", "wmalossless",
+        "ac3", "eac3", "dts", "dca", "amr_nb", "amr_wb",
+        "speex", "gsm", "musepack", "mpc7", "mpc8", "atrac3"
+    };
+    for (const char* name : kLossy) {
+        if (codecName == name) return true;
+    }
+    return false;
+}
+
+void adaptChannels(const double* src, size_t frames, uint32_t inCh,
+                   double* dst, uint32_t outCh) {
+    if (inCh == outCh) {
+        std::copy(src, src + frames * inCh, dst);
+        return;
+    }
+    if (inCh == 1 && outCh == 2) {
+        for (size_t i = 0; i < frames; ++i) {
+            const double s = src[i];
+            dst[i * 2] = s;
+            dst[i * 2 + 1] = s;
+        }
+        return;
+    }
+    if (inCh == 1 && outCh > 2) {
+        for (size_t i = 0; i < frames; ++i) {
+            const double s = src[i];
+            double* o = dst + i * outCh;
+            o[0] = s;
+            o[1] = s;
+            for (uint32_t c = 2; c < outCh; ++c) o[c] = 0.0;
+        }
+        return;
+    }
+    if (inCh >= 3 && outCh == 2) {
+        // ITU-R BS.775-3 normalized surround downmix (LFE omitted to prevent headroom collapse).
+        constexpr double kSq = 0.7071067811865475;
+        if (inCh == 3) {
+            constexpr double kNorm = 1.0 / (1.0 + kSq);
+            for (size_t i = 0; i < frames; ++i) {
+                const double* s = src + i * 3;
+                dst[i * 2] = (s[0] + kSq * s[2]) * kNorm;
+                dst[i * 2 + 1] = (s[1] + kSq * s[2]) * kNorm;
+            }
+        } else if (inCh == 4) {
+            constexpr double kNorm = 1.0 / (1.0 + kSq);
+            for (size_t i = 0; i < frames; ++i) {
+                const double* s = src + i * 4;
+                dst[i * 2] = (s[0] + kSq * s[2]) * kNorm;
+                dst[i * 2 + 1] = (s[1] + kSq * s[3]) * kNorm;
+            }
+        } else if (inCh == 5 || inCh == 6) {
+            // 5ch: FL FR FC SL SR | 6ch: FL FR FC LFE SL SR
+            const size_t slIdx = (inCh == 5) ? 3 : 4;
+            const size_t srIdx = (inCh == 5) ? 4 : 5;
+            constexpr double kNorm = 1.0 / (1.0 + kSq + kSq);
+            for (size_t i = 0; i < frames; ++i) {
+                const double* s = src + i * inCh;
+                dst[i * 2] = (s[0] + kSq * s[2] + kSq * s[slIdx]) * kNorm;
+                dst[i * 2 + 1] = (s[1] + kSq * s[2] + kSq * s[srIdx]) * kNorm;
+            }
+        } else if (inCh >= 8) {
+            // 7.1: FL FR FC LFE BL BR SL SR
+            constexpr double kNorm = 1.0 / (1.0 + 3.0 * kSq);
+            for (size_t i = 0; i < frames; ++i) {
+                const double* s = src + i * inCh;
+                dst[i * 2] = (s[0] + kSq * s[2] + kSq * s[4] + kSq * s[6]) * kNorm;
+                dst[i * 2 + 1] = (s[1] + kSq * s[2] + kSq * s[5] + kSq * s[7]) * kNorm;
+            }
+        } else {
+            // 7ch fallback (FL FR FC LFE BC SL SR)
+            constexpr double kNorm = 1.0 / (1.0 + 2.5 * kSq);
+            for (size_t i = 0; i < frames; ++i) {
+                const double* s = src + i * inCh;
+                dst[i * 2] = (s[0] + kSq * s[2] + 0.5 * kSq * s[4] + kSq * s[5]) * kNorm;
+                dst[i * 2 + 1] = (s[1] + kSq * s[2] + 0.5 * kSq * s[4] + kSq * s[6]) * kNorm;
+            }
+        }
+        return;
+    }
+    const uint32_t copyCh = std::min(inCh, outCh);
+    for (size_t i = 0; i < frames; ++i) {
+        const double* s = src + i * inCh;
+        double* o = dst + i * outCh;
+        for (uint32_t c = 0; c < copyCh; ++c) o[c] = s[c];
+        for (uint32_t c = copyCh; c < outCh; ++c) o[c] = 0.0;
+    }
+}
 } // namespace
 
 DspPipeline::DspPipeline() = default;
@@ -21,23 +113,41 @@ DspPipeline::DspPipeline() = default;
 void DspPipeline::configure(const DspConfig& config,
                             const StreamFormat& sourceFormat,
                             const StreamFormat& outputFormat,
-                            const TrackReplayGainInfo& rgInfo) {
+                            const TrackReplayGainInfo& rgInfo,
+                            bool hardwareVolumeActive,
+                            bool isPipeWire) {
     config_ = config;
     sourceFormat_ = sourceFormat;
     outputFormat_ = outputFormat;
     rgInfo_ = rgInfo;
+    hardwareVolumeActive_ = hardwareVolumeActive;
+    isPipeWire_ = isPipeWire;
 
     const uint32_t inRate = sourceFormat.sampleRate > 0 ? sourceFormat.sampleRate : 48000;
     const uint32_t outRate = outputFormat.sampleRate > 0 ? outputFormat.sampleRate : inRate;
-    const uint32_t channels = sourceFormat.channels > 0 ? sourceFormat.channels : 2;
+    const uint32_t inCh = sourceFormat.channels > 0 ? sourceFormat.channels : 2;
+    const uint32_t channels = outputFormat.channels > 0 ? outputFormat.channels : inCh;
+
+    const bool lossy = isLossyCodec(sourceFormat.codecName);
+    const uint32_t outEffBits = outputFormat.effectiveBits();
+    const uint32_t srcBits = sourceFormat.bitsPerSample > 0
+        ? sourceFormat.bitsPerSample
+        : sampleFormatBitDepth(sourceFormat.sampleFormat);
+    const bool bitDepthPreserved =
+        (sourceFormat.isDsd && (outputFormat.sampleFormat == SampleFormat::DsdU32BE
+                                || outputFormat.sampleFormat == SampleFormat::DsdU32LE))
+        || (outEffBits == 0 || srcBits == 0 || outEffBits >= srcBits);
 
     bitPerfectActive_ = config.bitPerfectMode
+        && !isPipeWire
+        && !lossy
         && (inRate == outRate)
-        && (sourceFormat.channels == outputFormat.channels);
+        && (inCh == channels)
+        && bitDepthPreserved;
 
     // ReplayGain calculation
     effectiveRgDb_ = 0.0;
-    if (!bitPerfectActive_ && config.replayGain.mode != ReplayGainMode::Off) {
+    if (!bitPerfectActive_ && !config.bitPerfectMode && config.replayGain.mode != ReplayGainMode::Off) {
         double gainDb = config.replayGain.preampWithoutRgDb;
         double peak = 1.0;
         bool hasRg = false;
@@ -57,10 +167,19 @@ void DspPipeline::configure(const DspConfig& config,
         effectiveRgDb_ = gainDb;
     }
 
-    preampLinear_ = dbToLinear(std::clamp(config.preampDb + effectiveRgDb_, -36.0, 24.0));
-    targetVolumeLinear_ = (config.mute || config.volumeDb <= -60.0)
-        ? 0.0
-        : dbToLinear(std::clamp(config.volumeDb, -60.0, 0.0));
+    targetPreampLinear_ = config.bitPerfectMode
+        ? 1.0
+        : dbToLinear(std::clamp(config.preampDb + effectiveRgDb_, -36.0, 24.0));
+    const double bal = std::clamp(config.balance, -1.0, 1.0);
+    constexpr double kHalfPi = 1.5707963267948966;
+    targetGainL_ = (bal > 0.0 ? std::cos(bal * kHalfPi) : 1.0) * (config.invertPhaseL ? -1.0 : 1.0);
+    targetGainR_ = (bal < 0.0 ? std::cos(-bal * kHalfPi) : 1.0) * (config.invertPhaseR ? -1.0 : 1.0);
+    // Double-attenuation guard: when ALSA hardware DAC mixer handles volume, keep 64-bit DSP at unity (0 dB).
+    targetVolumeLinear_ = (hardwareVolumeActive || config.bitPerfectMode)
+        ? 1.0
+        : ((config.mute || config.volumeDb <= -60.0)
+            ? 0.0
+            : dbToLinear(std::clamp(config.volumeDb, -60.0, 0.0)));
     volumeSmoothCoeff_ = std::exp(-1.0 / (0.005 * static_cast<double>(outRate))); // ~5 ms smooth ramp
 
     // Subsonic / Ultrasonic 4th-order Butterworth filters
@@ -142,8 +261,8 @@ void DspPipeline::configure(const DspConfig& config,
     // Dynamics (Compressor + Lookahead Limiter)
     dynamics_.configure(config.dynamics, outRate, channels);
 
-    // Dither & Noise Shaping
-    dither_.configure(config.dither, outputFormat.sampleFormat, outRate, channels);
+    // Dither & Noise Shaping (always honor hardware significantBits / msbits!)
+    dither_.configure(config.dither, outputFormat.sampleFormat, outRate, channels, outputFormat.significantBits);
     meterSampleRate_.store(outRate, std::memory_order_relaxed);
 }
 
@@ -165,6 +284,9 @@ void DspPipeline::resetState() {
     dsdMod_.reset();
     dither_.reset();
     spectrum_.reset();
+    currentPreampLinear_ = targetPreampLinear_;
+    currentGainL_ = targetGainL_;
+    currentGainR_ = targetGainR_;
     currentVolumeLinear_ = targetVolumeLinear_;
 }
 
@@ -178,25 +300,36 @@ void DspPipeline::resetClipIndicators() {
 }
 
 void DspPipeline::applyPreStages(double* data, size_t frames) {
-    const uint32_t channels = sourceFormat_.channels > 0 ? sourceFormat_.channels : 2;
+    const uint32_t channels = outputFormat_.channels > 0 ? outputFormat_.channels : 2;
 
-    // 1. Preamp + ReplayGain
-    if (std::abs(preampLinear_ - 1.0) > 1e-9) {
-        const size_t n = frames * channels;
-        const double g = preampLinear_;
-        for (size_t i = 0; i < n; ++i) data[i] *= g;
+    // 1. Click-free smoothed Preamp + ReplayGain
+    const double coeff = volumeSmoothCoeff_;
+    const double pTarget = targetPreampLinear_;
+    if (std::abs(currentPreampLinear_ - pTarget) > 1e-7 || std::abs(pTarget - 1.0) > 1e-7) {
+        double p = currentPreampLinear_;
+        for (size_t i = 0; i < frames; ++i) {
+            p = coeff * p + (1.0 - coeff) * pTarget;
+            if (std::abs(p - pTarget) < 1e-6) p = pTarget;
+            double* f = data + i * channels;
+            for (uint32_t c = 0; c < channels; ++c) f[c] *= p;
+        }
+        currentPreampLinear_ = p;
     }
 
-    // 2. Channel utilities (Mono / Swap / Phase Invert / Balance)
+    // 2. Click-free Channel utilities (Mono / Swap / Phase Invert / Constant-Power Balance)
     const bool needChannelOps = config_.monoMix || config_.swapChannels
         || config_.invertPhaseL || config_.invertPhaseR
-        || std::abs(config_.balance) > 1e-4;
+        || std::abs(config_.balance) > 1e-4
+        || std::abs(currentGainL_ - targetGainL_) > 1e-6
+        || std::abs(currentGainR_ - targetGainR_) > 1e-6;
     if (needChannelOps && channels >= 2) {
-        const double bal = std::clamp(config_.balance, -1.0, 1.0);
-        const double gainL = (bal > 0.0 ? (1.0 - bal) : 1.0) * (config_.invertPhaseL ? -1.0 : 1.0);
-        const double gainR = (bal < 0.0 ? (1.0 + bal) : 1.0) * (config_.invertPhaseR ? -1.0 : 1.0);
-
+        double gL = currentGainL_;
+        double gR = currentGainR_;
+        const double tL = targetGainL_;
+        const double tR = targetGainR_;
         for (size_t i = 0; i < frames; ++i) {
+            gL = coeff * gL + (1.0 - coeff) * tL;
+            gR = coeff * gR + (1.0 - coeff) * tR;
             double& L = data[i * channels];
             double& R = data[i * channels + 1];
             double l = L, r = R;
@@ -208,9 +341,11 @@ void DspPipeline::applyPreStages(double* data, size_t frames) {
             if (config_.swapChannels) {
                 std::swap(l, r);
             }
-            L = l * gainL;
-            R = r * gainR;
+            L = l * gL;
+            R = r * gR;
         }
+        currentGainL_ = (std::abs(gL - tL) < 1e-6) ? tL : gL;
+        currentGainR_ = (std::abs(gR - tR) < 1e-6) ? tR : gR;
     }
 
     // 3. Subsonic / Ultrasonic Butterworth filters
@@ -364,17 +499,17 @@ size_t DspPipeline::process(const double* input, size_t inFrames, std::vector<ui
     const size_t bps = bytesPerSample(outputFormat_.sampleFormat);
     if (bps == 0) return 0;
 
-    if (bitPerfectActive_) {
-        // True bit-perfect bypass: NO scaling, NO EQ, NO limiter, NO dither!
-        updateMeters(input, inFrames, inCh, sourceFormat_.sampleRate);
+    if (bitPerfectActive_ || (config_.bitPerfectMode && sourceFormat_.sampleRate == outputFormat_.sampleRate
+                              && inCh == outCh && !dsdMod_.isActive())) {
+        // Bypass all DSP stages when Bit-Perfect is enabled (honest bitPerfectActive_ badge tracks hardware exclusivity).
+        updateMeters(input, inFrames, outCh, sourceFormat_.sampleRate);
         outBytes.resize(inFrames * outCh * bps);
         packing::packDoubleToBuffer(input, outBytes.data(), inFrames * outCh, outputFormat_.sampleFormat);
         return inFrames;
     }
 
-    const size_t inSamples = inFrames * inCh;
-    workBuf_.resize(inSamples);
-    std::copy(input, input + inSamples, workBuf_.begin());
+    workBuf_.resize(inFrames * std::max(inCh, outCh));
+    adaptChannels(input, inFrames, inCh, workBuf_.data(), outCh);
 
     applyPreStages(workBuf_.data(), inFrames);
 
@@ -471,6 +606,7 @@ MeterSnapshot DspPipeline::meterSnapshot() {
     }
     uint32_t sr = meterSampleRate_.load(std::memory_order_relaxed);
     spectrum_.computeSpectrum(snap.spectrumDb, sr);
+    spectrum_.fillLoudness(snap);
     snap.sampleRate = sr;
     return snap;
 }
@@ -484,23 +620,55 @@ SignalPathSnapshot DspPipeline::buildSignalPath(const std::string& backendName,
     snap.outputBackend = backendName;
     snap.outputDevice = deviceName;
 
+    const bool lossy = isLossyCodec(sourceFormat_.codecName);
+    std::string srcDetail = sourceFormat_.isValid() ? sourceFormat_.summary() : "No file loaded";
+    if (lossy && sourceFormat_.bitrate > 0) {
+        char brBuf[48];
+        std::snprintf(brBuf, sizeof(brBuf), " · %lld kbps",
+                      static_cast<long long>(sourceFormat_.bitrate / 1000));
+        srcDetail += brBuf;
+    }
     snap.stages.push_back({
         "Source File",
-        sourceFormat_.isValid() ? sourceFormat_.summary() : "No file loaded",
-        SignalQuality::BitPerfect
+        srcDetail,
+        lossy ? SignalQuality::Lossy : SignalQuality::BitPerfect
     });
 
     snap.stages.push_back({
         "Decoder (FFmpeg)",
-        sourceFormat_.isDsd ? "DSD -> 64-bit Float PCM" : "Lossless/PCM -> 64-bit Float",
-        sourceFormat_.isDsd ? SignalQuality::Enhanced64 : SignalQuality::BitPerfect
+        sourceFormat_.isDsd ? "DSD -> 64-bit Float PCM"
+            : lossy ? "Lossy Decode -> 64-bit Float" : "Lossless/PCM -> 64-bit Float",
+        sourceFormat_.isDsd ? SignalQuality::Enhanced64
+            : lossy ? SignalQuality::Lossy : SignalQuality::BitPerfect
     });
+
+    if (sourceFormat_.channels > 0 && outputFormat_.channels > 0
+        && sourceFormat_.channels != outputFormat_.channels) {
+        char buf[96];
+        std::snprintf(buf, sizeof(buf), "%uch -> %uch (%s)",
+                      sourceFormat_.channels, outputFormat_.channels,
+                      sourceFormat_.channels == 1 ? "Dual-Mono Upmix" : "ITU-R BS.775-3 Downmix");
+        snap.stages.push_back({"Channel Matrix", buf, SignalQuality::Enhanced64});
+    }
 
     if (bitPerfectActive_) {
         snap.stages.push_back({
             "Bit-Perfect Bypass",
             "All DSP, volume scaling, resampling & dithering bypassed",
             SignalQuality::BitPerfect
+        });
+    } else if (config_.bitPerfectMode) {
+        std::string reason = isPipeWire_ ? "Shared PipeWire graph (software mixed)"
+            : lossy ? "Lossy source codec"
+            : (outputFormat_.effectiveBits() < sourceFormat_.bitsPerSample)
+                ? "Output bit depth lower than source"
+            : (sourceFormat_.sampleRate != outputFormat_.sampleRate)
+                ? "Output sample rate differs from source"
+            : "Channel count differs from source";
+        snap.stages.push_back({
+            "DSP Bypassed (Not Bit-Perfect)",
+            reason,
+            SignalQuality::Enhanced64
         });
     } else {
         if (config_.replayGain.mode != ReplayGainMode::Off && std::abs(effectiveRgDb_) > 1e-3) {
@@ -514,6 +682,20 @@ SignalPathSnapshot DspPipeline::buildSignalPath(const std::string& backendName,
             char buf[64];
             std::snprintf(buf, sizeof(buf), "%+.1f dB (64-bit Float)", config_.preampDb);
             snap.stages.push_back({"Master Preamp", buf, SignalQuality::Enhanced64});
+        }
+        if (config_.monoMix || config_.swapChannels || config_.invertPhaseL
+            || config_.invertPhaseR || std::abs(config_.balance) > 1e-4) {
+            std::string ops;
+            if (config_.monoMix) ops += "Mono ";
+            if (config_.swapChannels) ops += "Swap ";
+            if (config_.invertPhaseL) ops += "InvL ";
+            if (config_.invertPhaseR) ops += "InvR ";
+            if (std::abs(config_.balance) > 1e-4) {
+                char bBuf[32];
+                std::snprintf(bBuf, sizeof(bBuf), "Bal %+.0f%%", config_.balance * 100.0);
+                ops += bBuf;
+            }
+            snap.stages.push_back({"Channel Ops", ops, SignalQuality::Enhanced64});
         }
         if (config_.filters.subsonicEnabled || config_.filters.ultrasonicEnabled) {
             snap.stages.push_back({"Subsonic / Ultrasonic", "4th-order Butterworth (64-bit)", SignalQuality::Enhanced64});
@@ -584,7 +766,11 @@ SignalPathSnapshot DspPipeline::buildSignalPath(const std::string& backendName,
                           formatRateKhz(outputFormat_.sampleRate).c_str());
             snap.stages.push_back({"Resampler", buf, SignalQuality::Enhanced64});
         }
-        if (config_.mute || config_.volumeDb < -0.05) {
+        if (hardwareVolumeActive_) {
+            char buf[96];
+            std::snprintf(buf, sizeof(buf), config_.mute ? "Muted (Hardware DAC Mixer)" : "%.1f dB (Hardware DAC Mixer)", config_.volumeDb);
+            snap.stages.push_back({"Hardware Volume", buf, SignalQuality::BitPerfect});
+        } else if (config_.mute || config_.volumeDb < -0.05) {
             char buf[64];
             std::snprintf(buf, sizeof(buf), config_.mute ? "Muted" : "%.1f dB (smoothed 64-bit)", config_.volumeDb);
             snap.stages.push_back({"Digital Volume", buf, SignalQuality::Enhanced64});

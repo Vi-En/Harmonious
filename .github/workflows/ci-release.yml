@@ -1,0 +1,31 @@
+name: CI & Release
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential pkg-config qmake6 qt6-base-dev qt6-svg-dev \
+            libavformat-dev libavcodec-dev libavutil-dev libswresample-dev \
+            libsoxr-dev libebur128-dev librubberband-dev libfftw3-dev \
+            libsamplerate0-dev libasound2-dev libpipewire-0.3-dev \
+            libtag1-dev libsqlite3-dev
+      - name: Build & run unit tests
+        run: make test
+      - name: Headless CLI check
+        run: |
+          env -u DISPLAY -u WAYLAND_DISPLAY ./app/harmonious --version
+          env -u DISPLAY -u WAYLAND_DISPLAY ./app/harmonious --list-devices
+      - name: Offscreen UI smoke test
+        run: QT_QPA_PLATFORM=offscreen ./app/harmonious --smoke-test

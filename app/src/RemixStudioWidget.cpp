@@ -11,6 +11,9 @@
 #include "harmonious/remix/StemSeparator.h"
 
 #include <QApplication>
+#include <QCompleter>
+#include <QDragEnterEvent>
+#include <QDropEvent>
 #include <QFileDialog>
 #include <QFrame>
 #include <QHBoxLayout>
@@ -19,6 +22,7 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QMessageBox>
+#include <QMimeData>
 #include <QPointer>
 #include <QScrollArea>
 #include <QVBoxLayout>
@@ -32,6 +36,17 @@ namespace harmonious::ui {
 RemixStudioWidget::RemixStudioWidget(LibraryDatabase* db, ModuleManager* modules, QWidget* parent)
     : QWidget(parent), db_(db), modules_(modules), engine_(std::make_shared<RemixEngine>()) {
     buildUi();
+    meterTimer_ = new QTimer(this);
+    meterTimer_->setInterval(50);
+    connect(meterTimer_, &QTimer::timeout, this, [this]() {
+        if (!playing_) { meterTimer_->stop(); return; }
+        for (int i = 0; i < kRemixLanes; ++i) {
+            if (!laneUi_[i].meterBar) continue;
+            const float db = engine_->lanePeakDb(i);
+            const int pct = std::clamp(static_cast<int>(std::llround((db + 60.0f) * (100.0f / 60.0f))), 0, 100);
+            laneUi_[i].meterBar->setValue(pct);
+        }
+    });
     if (modules_) {
         connect(modules_, &ModuleManager::modulesChanged, this, &RemixStudioWidget::refreshModuleStatus);
     }
@@ -42,7 +57,7 @@ RemixStudioWidget::RemixStudioWidget(LibraryDatabase* db, ModuleManager* modules
 
 RemixStudioWidget::~RemixStudioWidget() {
     alive_->store(false);
-    cancelWork_.store(true);
+    cancelWork_->store(true);
 }
 
 QString RemixStudioWidget::remixConfigToJson(const RemixConfig& cfg) {
@@ -58,6 +73,7 @@ QString RemixStudioWidget::remixConfigToJson(const RemixConfig& cfg) {
         lo["trackTitle"] = QString::fromStdString(l.trackTitle);
         lo["stemPath"] = QString::fromStdString(l.stemPath);
         lo["sourceBpm"] = l.sourceBpm;
+        lo["sourceFirstBeatSec"] = l.sourceFirstBeatSec;
         lo["sourceKey"] = l.sourceKey;
         lo["gainDb"] = l.gainDb;
         lo["pan"] = l.pan;
@@ -89,6 +105,7 @@ bool RemixStudioWidget::remixConfigFromJson(const QString& json, RemixConfig& ou
         l.trackTitle = lo["trackTitle"].toString().toStdString();
         l.stemPath = lo["stemPath"].toString().toStdString();
         l.sourceBpm = lo["sourceBpm"].toDouble(120.0);
+        l.sourceFirstBeatSec = lo["sourceFirstBeatSec"].toDouble(0.0);
         l.sourceKey = lo["sourceKey"].toInt(-1);
         l.gainDb = lo["gainDb"].toDouble(0.0);
         l.pan = lo["pan"].toDouble(0.0);
@@ -177,7 +194,7 @@ void RemixStudioWidget::buildUi() {
     mbLay->setContentsMargins(16, 12, 16, 12);
     mbLay->setSpacing(12);
     moduleBannerLabel_ = new QLabel(
-        "4-stem separation requires the optional Remix Studio ONNX module (~110 MB, MIT). "
+        "4-stem separation requires the optional Remix Studio ONNX module (~185 MB, MIT). "
         "You can still mix cached stems or any local audio files non-destructively.");
     moduleBannerLabel_->setObjectName("muted");
     moduleBannerLabel_->setWordWrap(true);
@@ -318,7 +335,7 @@ void RemixStudioWidget::buildUi() {
     cancelBtn_->setFixedHeight(28);
     cancelBtn_->hide();
     connect(cancelBtn_, &QPushButton::clicked, this, [this]() {
-        cancelWork_.store(true);
+        cancelWork_->store(true);
         statusLabel_->setText("Cancelling...");
     });
     sepRow->addWidget(cancelBtn_);
@@ -335,6 +352,10 @@ void RemixStudioWidget::buildUi() {
         cLay->setSpacing(8);
 
         auto& ui = laneUi_[i];
+        ui.card = card;
+        card->setAcceptDrops(true);
+        card->setProperty("remixLaneIndex", i);
+        card->installEventFilter(this);
 
         // Row 1: Lane label | Track selector | Separate | BPM·Key badge
         auto* r1 = new QHBoxLayout();
@@ -345,7 +366,15 @@ void RemixStudioWidget::buildUi() {
         r1->addWidget(nameLbl);
 
         ui.trackCombo = new QComboBox();
+        ui.trackCombo->setEditable(true);
+        ui.trackCombo->setInsertPolicy(QComboBox::NoInsert);
         ui.trackCombo->setMinimumWidth(220);
+        if (auto* comp = new QCompleter(ui.trackCombo->model(), ui.trackCombo)) {
+            comp->setFilterMode(Qt::MatchContains);
+            comp->setCaseSensitivity(Qt::CaseInsensitive);
+            comp->setCompletionMode(QCompleter::PopupCompletion);
+            ui.trackCombo->setCompleter(comp);
+        }
         connect(ui.trackCombo, qOverload<int>(&QComboBox::activated), this, [this, i](int idx) {
             if (updating_) return;
             const QString key = laneUi_[i].trackCombo->itemData(idx).toString();
@@ -439,6 +468,13 @@ void RemixStudioWidget::buildUi() {
         });
         r2->addWidget(ui.pitchScrub);
         cLay->addLayout(r2);
+
+        ui.meterBar = new QProgressBar();
+        ui.meterBar->setRange(0, 100);
+        ui.meterBar->setValue(0);
+        ui.meterBar->setTextVisible(false);
+        ui.meterBar->setFixedHeight(3);
+        cLay->addWidget(ui.meterBar);
 
         ui.progBar = new QProgressBar();
         ui.progBar->setRange(0, 100);
@@ -590,6 +626,7 @@ void RemixStudioWidget::loadTrackIntoLane(int lane, const QString& segmentKey) {
     TrackAnalysisRecord an;
     if (db_->loadTrackAnalysis(lc.trackKey, an)) {
         lc.sourceBpm = an.bpm;
+        lc.sourceFirstBeatSec = an.firstBeatSec;
         lc.sourceKey = an.musicalKey;
     }
     syncUiFromConfig();
@@ -627,7 +664,8 @@ void RemixStudioWidget::separateLane(int lane) {
     if (cancelBtn_) cancelBtn_->show();
     laneUi_[lane].progBar->setValue(2);
     laneUi_[lane].progBar->show();
-    cancelWork_.store(false);
+    auto cancelTok = std::make_shared<std::atomic<bool>>(false);
+    cancelWork_ = cancelTok;
     QPointer<RemixStudioWidget> self(this);
     auto alive = alive_;
     const std::string path = tr.path;
@@ -637,7 +675,7 @@ void RemixStudioWidget::separateLane(int lane) {
     sopts.overlap = 0.25;
     sopts.transitionPower = 1.0;
 
-    std::thread([self, alive, lane, key, path, modDir, cacheRoot, maxBytes, sopts]() {
+    std::thread([self, alive, cancelTok, lane, key, path, modDir, cacheRoot, maxBytes, sopts]() {
         StemSet out;
         std::string err;
         const bool ok = StemSeparator::separateTrack(
@@ -650,7 +688,7 @@ void RemixStudioWidget::separateLane(int lane) {
                     self->statusLabel_->setText(QString::fromStdString(stage));
                 }, Qt::QueuedConnection);
             },
-            self->cancelWork_, &err);
+            *cancelTok, &err);
         const std::string prov = StemSeparator::activeExecutionProvider();
 
         QMetaObject::invokeMethod(qApp, [self, alive, lane, key, ok, out, err, prov]() {
@@ -726,7 +764,8 @@ void RemixStudioWidget::separateAllLanes() {
     sopts.transitionPower = 1.0;
 
     busySeparating_ = true;
-    cancelWork_.store(false);
+    auto cancelTok = std::make_shared<std::atomic<bool>>(false);
+    cancelWork_ = cancelTok;
     if (sepAllBtn_) sepAllBtn_->setEnabled(false);
     for (int i = 0; i < kRemixLanes; ++i) laneUi_[i].sepBtn->setEnabled(false);
     if (cancelBtn_) cancelBtn_->show();
@@ -734,11 +773,11 @@ void RemixStudioWidget::separateAllLanes() {
     QPointer<RemixStudioWidget> self(this);
     auto alive = alive_;
 
-    std::thread([self, alive, jobs, modDir, cacheRoot, maxBytes, sopts]() {
+    std::thread([self, alive, cancelTok, jobs, modDir, cacheRoot, maxBytes, sopts]() {
         bool allOk = true;
         std::string lastErr;
         for (size_t ji = 0; ji < jobs.size(); ++ji) {
-            if (self->cancelWork_.load()) { allOk = false; lastErr = "Cancelled."; break; }
+            if (cancelTok->load()) { allOk = false; lastErr = "Cancelled."; break; }
             const auto& [key, path] = jobs[ji];
             StemSet out;
             std::string err;
@@ -752,7 +791,7 @@ void RemixStudioWidget::separateAllLanes() {
                             .arg(ji + 1).arg(total).arg(QString::fromStdString(stage)));
                     }, Qt::QueuedConnection);
                 },
-                self->cancelWork_, &err);
+                *cancelTok, &err);
             if (!ok) {
                 allOk = false;
                 lastErr = err;
@@ -787,27 +826,40 @@ void RemixStudioWidget::separateAllLanes() {
 
 void RemixStudioWidget::analyzeAllLanes() {
     if (!db_) return;
+    // Read all TrackRecords safely on the UI thread before spawning worker thread (zero cross-thread db_ access!).
+    struct Job { int lane; std::string key; std::string path; double startSec; double endSec; };
+    std::vector<Job> jobs;
+    for (int i = 0; i < kRemixLanes; ++i) {
+        const std::string& key = config_.lanes[i].trackKey;
+        if (key.empty()) continue;
+        TrackRecord tr;
+        if (db_->trackBySegmentKey(key, tr)) {
+            jobs.push_back({i, key, tr.path, tr.startSec, tr.endSec});
+        }
+    }
+    if (jobs.empty()) {
+        statusLabel_->setText("Assign at least one track before analyzing BPM & key.");
+        return;
+    }
+
     QPointer<RemixStudioWidget> self(this);
     auto alive = alive_;
-    std::array<std::string, kRemixLanes> keys;
-    for (int i = 0; i < kRemixLanes; ++i) keys[i] = config_.lanes[i].trackKey;
-    statusLabel_->setText("Analyzing BPM & musical key...");
+    statusLabel_->setText("Analyzing BPM, beat-1 downbeat & musical key...");
 
-    std::thread([self, alive, keys]() {
-        for (int i = 0; i < kRemixLanes; ++i) {
-            if (!alive->load() || keys[i].empty()) continue;
-            TrackRecord tr;
-            if (!self->db_->trackBySegmentKey(keys[i], tr)) continue;
-            const TrackAnalysis an = BpmKeyAnalyzer::analyzeFile(tr.path, tr.startSec, tr.endSec);
+    std::thread([self, alive, jobs]() {
+        for (const auto& j : jobs) {
+            if (!alive->load()) break;
+            const TrackAnalysis an = BpmKeyAnalyzer::analyzeFile(j.path, j.startSec, j.endSec);
             if (!an.valid()) continue;
-            QMetaObject::invokeMethod(qApp, [self, alive, i, keys, an]() {
+            QMetaObject::invokeMethod(qApp, [self, alive, j, an]() {
                 if (!alive->load() || !self) return;
                 if (self->db_) {
-                    self->db_->saveTrackAnalysis({keys[i], an.bpm, an.musicalKey, an.confidence});
+                    self->db_->saveTrackAnalysis({j.key, an.bpm, an.musicalKey, an.confidence, an.firstBeatSec});
                 }
-                if (self->config_.lanes[i].trackKey == keys[i]) {
-                    self->config_.lanes[i].sourceBpm = an.bpm;
-                    self->config_.lanes[i].sourceKey = an.musicalKey;
+                if (self->config_.lanes[j.lane].trackKey == j.key) {
+                    self->config_.lanes[j.lane].sourceBpm = an.bpm;
+                    self->config_.lanes[j.lane].sourceFirstBeatSec = an.firstBeatSec;
+                    self->config_.lanes[j.lane].sourceKey = an.musicalKey;
                 }
                 self->syncUiFromConfig();
             }, Qt::QueuedConnection);
@@ -815,16 +867,55 @@ void RemixStudioWidget::analyzeAllLanes() {
         QMetaObject::invokeMethod(qApp, [self, alive]() {
             if (!alive->load() || !self) return;
             self->pushLiveParams();
-            self->statusLabel_->setText("BPM & Key analysis complete.");
+            self->statusLabel_->setText("BPM, beat-1 phase & key analysis complete.");
         }, Qt::QueuedConnection);
     }).detach();
 }
 
+void RemixStudioWidget::setPlayingState(bool playing) {
+    playing_ = playing;
+    if (playBtn_) {
+        playBtn_->setIconId(playing ? IconId::Pause : IconId::Play);
+        playBtn_->setCustomText(playing ? "Stop Remix" : "Play Remix");
+    }
+    if (playing) {
+        if (meterTimer_ && !meterTimer_->isActive()) meterTimer_->start();
+    } else {
+        if (meterTimer_) meterTimer_->stop();
+        for (int i = 0; i < kRemixLanes; ++i) {
+            if (laneUi_[i].meterBar) laneUi_[i].meterBar->setValue(0);
+        }
+    }
+}
+
+bool RemixStudioWidget::eventFilter(QObject* obj, QEvent* event) {
+    bool ok = false;
+    const int lane = obj ? obj->property("remixLaneIndex").toInt(&ok) : -1;
+    if (ok && lane >= 0 && lane < kRemixLanes) {
+        if (event->type() == QEvent::DragEnter) {
+            auto* de = static_cast<QDragEnterEvent*>(event);
+            if (de->mimeData()->hasFormat("application/x-harmonious-track-key")) {
+                de->acceptProposedAction();
+                return true;
+            }
+        } else if (event->type() == QEvent::Drop) {
+            auto* de = static_cast<QDropEvent*>(event);
+            if (de->mimeData()->hasFormat("application/x-harmonious-track-key")) {
+                const QString key = QString::fromUtf8(de->mimeData()->data("application/x-harmonious-track-key"));
+                if (!key.isEmpty()) {
+                    loadTrackIntoLane(lane, key);
+                    de->acceptProposedAction();
+                    return true;
+                }
+            }
+        }
+    }
+    return QWidget::eventFilter(obj, event);
+}
+
 void RemixStudioWidget::togglePlayback() {
     if (playing_) {
-        playing_ = false;
-        playBtn_->setIconId(IconId::Play);
-        playBtn_->setCustomText("Play Remix");
+        setPlayingState(false);
         emit stopRemixRequested();
         return;
     }
@@ -835,9 +926,7 @@ void RemixStudioWidget::togglePlayback() {
         statusLabel_->setText(err.empty() ? QString("Assign at least one track/stem to play.") : QString::fromStdString(err));
         return;
     }
-    playing_ = true;
-    playBtn_->setIconId(IconId::Pause);
-    playBtn_->setCustomText("Stop Remix");
+    setPlayingState(true);
     emit playRemixRequested(engine_);
 }
 
@@ -877,16 +966,17 @@ void RemixStudioWidget::exportRemix(bool asFlac) {
     if (outPath.isEmpty()) return;
 
     statusLabel_->setText(QString("Exporting %1...").arg(asFlac ? "FLAC" : "WAV"));
-    cancelWork_.store(false);
+    auto cancelTok = std::make_shared<std::atomic<bool>>(false);
+    cancelWork_ = cancelTok;
     auto eng = std::make_shared<RemixEngine>();
     RemixConfig snap = config_;
     QPointer<RemixStudioWidget> self(this);
     auto alive = alive_;
 
-    std::thread([self, alive, eng, snap, outPath, asFlac]() {
+    std::thread([self, alive, cancelTok, eng, snap, outPath, asFlac]() {
         std::string err;
         eng->configure(snap, &err);
-        const bool ok = eng->exportMixToFile(outPath.toStdString(), asFlac, nullptr, self->cancelWork_, &err);
+        const bool ok = eng->exportMixToFile(outPath.toStdString(), asFlac, nullptr, *cancelTok, &err);
         QMetaObject::invokeMethod(qApp, [self, alive, ok, outPath, err]() {
             if (!alive->load() || !self) return;
             self->statusLabel_->setText(ok

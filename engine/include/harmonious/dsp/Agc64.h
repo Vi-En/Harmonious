@@ -26,6 +26,8 @@ private:
     double gateDb_ = -55.0;
     double attackCoeff_ = 0.0;
     double releaseCoeff_ = 0.0;
+    double envAttackAlpha_ = 0.01;
+    double envReleaseAlpha_ = 0.001;
     double rmsEnvSq_ = 1e-6;
     double currentGainDb_ = 0.0;
 };

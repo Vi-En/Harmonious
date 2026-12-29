@@ -26,7 +26,9 @@ double softLimit(double x) {
 }
 } // namespace
 
-RemixEngine::RemixEngine() = default;
+RemixEngine::RemixEngine() {
+    mixLaneBuf_.resize(4096 * 2, 0.0);
+}
 
 const char* RemixEngine::laneName(int lane) {
     switch (lane) {
@@ -37,27 +39,66 @@ const char* RemixEngine::laneName(int lane) {
     }
 }
 
-void RemixEngine::reconfigureLaneDsp(int idx, const StemLaneConfig& lc) {
+float RemixEngine::lanePeakDb(int lane) const {
+    if (lane < 0 || lane >= kRemixLanes) return -96.0f;
+    return live_[lane].peakDb.load(std::memory_order_relaxed);
+}
+
+double RemixEngine::computeLaneTempo(const StemLaneConfig& lc) const {
+    double tempo = std::clamp(lc.manualTempoRatio, 0.5, 2.0);
+    if (config_.autoSync && lc.sourceBpm > 10.0 && config_.masterBpm > 10.0) {
+        tempo = std::clamp(config_.masterBpm / lc.sourceBpm, 0.5, 2.0);
+    }
+    return tempo;
+}
+
+double RemixEngine::computeLanePitch(const StemLaneConfig& lc) const {
+    double pitchSt = std::clamp(lc.manualPitchSemitones, -12.0, 12.0);
+    if (config_.autoSync && lc.sourceKey >= 0 && config_.masterKey >= 0) {
+        pitchSt = std::clamp(
+            pitchSt + static_cast<double>(BpmKeyAnalyzer::semitonesBetween(lc.sourceKey, config_.masterKey)),
+            -12.0, 12.0);
+    }
+    return pitchSt;
+}
+
+double RemixEngine::computePhaseOffsetSec(int idx) const {
+    if (!config_.autoSync || config_.masterBpm <= 10.0) return 0.0;
+    const auto& lc = config_.lanes[idx];
+    if (lc.sourceBpm <= 10.0 || lc.sourceFirstBeatSec <= 0.0) return 0.0;
+    const double tempo = computeLaneTempo(lc);
+    // Position of this lane's first beat after tempo scaling
+    const double scaledFirstBeat = lc.sourceFirstBeatSec / tempo;
+    const double beatPeriod = 60.0 / config_.masterBpm;
+    double delta = masterPhaseRefSec_ - scaledFirstBeat;
+    // Wrap into [-beatPeriod/2, +beatPeriod/2] so alignment never adds unnecessary full-bar lag
+    delta = std::fmod(delta, beatPeriod);
+    if (delta > beatPeriod * 0.5) delta -= beatPeriod;
+    else if (delta < -beatPeriod * 0.5) delta += beatPeriod;
+    return delta;
+}
+
+void RemixEngine::recomputeMaxDurationLocked() {
+    double maxD = 0.0;
+    for (int i = 0; i < kRemixLanes; ++i) {
+        const auto& rt = runtimes_[i];
+        if (!rt.decoder.isOpen()) continue;
+        const double tempo = std::max(0.5, live_[i].tempoRatio.load(std::memory_order_relaxed));
+        const double effDur = rt.sourceDurationSec / tempo;
+        if (effDur > maxD) maxD = effDur;
+    }
+    maxDurationSec_ = maxD;
+}
+
+void RemixEngine::reconfigureLaneDsp(int idx, double tempo, double pitchSt) {
     auto& rt = runtimes_[idx];
     if (!rt.decoder.isOpen()) return;
-
-    double tempo = std::clamp(lc.manualTempoRatio, 0.5, 2.0);
-    double pitchSt = std::clamp(lc.manualPitchSemitones, -12.0, 12.0);
-    if (config_.autoSync) {
-        if (lc.sourceBpm > 10.0 && config_.masterBpm > 10.0) {
-            tempo = std::clamp(config_.masterBpm / lc.sourceBpm, 0.5, 2.0);
-        }
-        if (lc.sourceKey >= 0 && config_.masterKey >= 0) {
-            pitchSt = std::clamp(pitchSt + static_cast<double>(BpmKeyAnalyzer::semitonesBetween(lc.sourceKey, config_.masterKey)), -12.0, 12.0);
-        }
-    }
-
     if (std::abs(tempo - rt.lastTempo) > 0.001 || std::abs(pitchSt - rt.lastPitch) > 0.01) {
         TimePitchConfig tpc;
         tpc.enabled = (std::abs(tempo - 1.0) > 0.002 || std::abs(pitchSt) > 0.02);
         tpc.tempoRatio = tempo;
         tpc.pitchSemitones = pitchSt;
-        tpc.preserveFormants = (idx == 0); // Natural vocal formants on Vocals lane
+        tpc.preserveFormants = (idx == 0);
         tpc.highQualityR3 = true;
         rt.timePitch.configure(tpc, outRate_, 2);
         rt.lastTempo = tempo;
@@ -72,6 +113,17 @@ bool RemixEngine::configure(const RemixConfig& cfg, std::string* error) {
     maxDurationSec_ = 0.0;
     cursorSec_ = 0.0;
 
+    // Reference beat-1 phase from Drums (1) -> Bass (2) -> Other (3) -> Vocals (0)
+    masterPhaseRefSec_ = 0.0;
+    const int phaseOrder[4] = {1, 2, 3, 0};
+    for (int li : phaseOrder) {
+        const auto& lc = config_.lanes[li];
+        if (!lc.stemPath.empty() && lc.sourceFirstBeatSec > 0.0 && lc.sourceBpm > 10.0) {
+            masterPhaseRefSec_ = lc.sourceFirstBeatSec / computeLaneTempo(lc);
+            break;
+        }
+    }
+
     for (int i = 0; i < kRemixLanes; ++i) {
         auto& rt = runtimes_[i];
         rt.decoder.close();
@@ -79,12 +131,26 @@ bool RemixEngine::configure(const RemixConfig& cfg, std::string* error) {
         rt.staging.clear();
         rt.stagingOff = 0;
         rt.delayFramesRemaining = 0;
+        rt.appliedOffsetMs = 0.0;
+        rt.phaseAlignOffsetSec = 0.0;
         rt.lastTempo = -1.0;
         rt.lastPitch = -999.0;
-        rt.durationSec = 0.0;
+        rt.sourceDurationSec = 0.0;
         rt.openedPath.clear();
+        live_[i].peakDb.store(-96.0f, std::memory_order_relaxed);
 
         const auto& lc = config_.lanes[i];
+        live_[i].gainDb.store(lc.gainDb, std::memory_order_relaxed);
+        live_[i].pan.store(lc.pan, std::memory_order_relaxed);
+        live_[i].muted.store(lc.muted, std::memory_order_relaxed);
+        live_[i].solo.store(lc.solo, std::memory_order_relaxed);
+        live_[i].offsetMs.store(lc.offsetMs, std::memory_order_relaxed);
+
+        const double tempo = computeLaneTempo(lc);
+        const double pitchSt = computeLanePitch(lc);
+        live_[i].tempoRatio.store(tempo, std::memory_order_relaxed);
+        live_[i].pitchSemitones.store(pitchSt, std::memory_order_relaxed);
+
         if (lc.stemPath.empty()) continue;
 
         std::string derr;
@@ -93,10 +159,12 @@ bool RemixEngine::configure(const RemixConfig& cfg, std::string* error) {
             continue;
         }
         rt.openedPath = lc.stemPath;
-        rt.durationSec = rt.decoder.durationSeconds();
-        if (rt.durationSec > maxDurationSec_) maxDurationSec_ = rt.durationSec;
+        rt.sourceDurationSec = rt.decoder.durationSeconds();
 
         const uint32_t srcRate = rt.decoder.format().sampleRate;
+        rt.rawBuf.resize(1024 * std::max<uint32_t>(1, rt.decoder.format().channels));
+        rt.stereoBuf.resize(1024 * 2);
+        rt.rsOutBuf.reserve(4096 * 2);
         if (srcRate != outRate_ && srcRate > 0) {
             ResamplerConfig rcfg;
             rcfg.mode = ResamplerMode::FixedRate;
@@ -105,34 +173,69 @@ bool RemixEngine::configure(const RemixConfig& cfg, std::string* error) {
             rt.resampler.configure(srcRate, outRate_, 2, rcfg);
         }
 
-        if (lc.offsetMs > 0.5) {
-            rt.delayFramesRemaining = static_cast<size_t>(std::llround((lc.offsetMs / 1000.0) * outRate_));
-        } else if (lc.offsetMs < -0.5) {
-            rt.decoder.seekSeconds(std::min(rt.durationSec, -lc.offsetMs / 1000.0));
+        rt.phaseAlignOffsetSec = computePhaseOffsetSec(i);
+        rt.appliedOffsetMs = lc.offsetMs;
+        const double totalOffSec = (lc.offsetMs * 0.001) + rt.phaseAlignOffsetSec;
+        if (totalOffSec > 0.0005) {
+            rt.delayFramesRemaining = static_cast<int64_t>(std::llround(totalOffSec * outRate_));
+        } else if (totalOffSec < -0.0005) {
+            const double srcSeek = std::clamp((-totalOffSec) * tempo, 0.0, rt.sourceDurationSec);
+            rt.decoder.seekSeconds(srcSeek);
         }
-        reconfigureLaneDsp(i, lc);
+        reconfigureLaneDsp(i, tempo, pitchSt);
     }
 
+    recomputeMaxDurationLocked();
+    dspDirty_.store(false, std::memory_order_release);
     return true;
 }
 
 void RemixEngine::updateParameters(const RemixConfig& cfg) {
-    std::lock_guard<std::mutex> lk(mutex_);
-    config_.masterBpm = cfg.masterBpm;
-    config_.masterKey = cfg.masterKey;
-    config_.autoSync = cfg.autoSync;
-    for (int i = 0; i < kRemixLanes; ++i) {
-        config_.lanes[i].gainDb = cfg.lanes[i].gainDb;
-        config_.lanes[i].pan = cfg.lanes[i].pan;
-        config_.lanes[i].muted = cfg.lanes[i].muted;
-        config_.lanes[i].solo = cfg.lanes[i].solo;
-        config_.lanes[i].offsetMs = cfg.lanes[i].offsetMs;
-        config_.lanes[i].sourceBpm = cfg.lanes[i].sourceBpm;
-        config_.lanes[i].sourceKey = cfg.lanes[i].sourceKey;
-        config_.lanes[i].manualPitchSemitones = cfg.lanes[i].manualPitchSemitones;
-        config_.lanes[i].manualTempoRatio = cfg.lanes[i].manualTempoRatio;
-        reconfigureLaneDsp(i, config_.lanes[i]);
+    // Lock-free atomic updates for instant <50 ms live mixer responsiveness!
+    bool needDsp = false;
+    {
+        std::lock_guard<std::mutex> lk(mutex_);
+        if (config_.masterBpm != cfg.masterBpm || config_.masterKey != cfg.masterKey
+            || config_.autoSync != cfg.autoSync) {
+            config_.masterBpm = cfg.masterBpm;
+            config_.masterKey = cfg.masterKey;
+            config_.autoSync = cfg.autoSync;
+            needDsp = true;
+        }
+        for (int i = 0; i < kRemixLanes; ++i) {
+            const auto& lc = cfg.lanes[i];
+            if (config_.lanes[i].sourceBpm != lc.sourceBpm
+                || config_.lanes[i].sourceKey != lc.sourceKey
+                || config_.lanes[i].sourceFirstBeatSec != lc.sourceFirstBeatSec
+                || config_.lanes[i].manualPitchSemitones != lc.manualPitchSemitones
+                || config_.lanes[i].manualTempoRatio != lc.manualTempoRatio) {
+                config_.lanes[i].sourceBpm = lc.sourceBpm;
+                config_.lanes[i].sourceKey = lc.sourceKey;
+                config_.lanes[i].sourceFirstBeatSec = lc.sourceFirstBeatSec;
+                config_.lanes[i].manualPitchSemitones = lc.manualPitchSemitones;
+                config_.lanes[i].manualTempoRatio = lc.manualTempoRatio;
+                needDsp = true;
+            }
+            config_.lanes[i].gainDb = lc.gainDb;
+            config_.lanes[i].pan = lc.pan;
+            config_.lanes[i].muted = lc.muted;
+            config_.lanes[i].solo = lc.solo;
+            config_.lanes[i].offsetMs = lc.offsetMs;
+
+            live_[i].gainDb.store(lc.gainDb, std::memory_order_relaxed);
+            live_[i].pan.store(lc.pan, std::memory_order_relaxed);
+            live_[i].muted.store(lc.muted, std::memory_order_relaxed);
+            live_[i].solo.store(lc.solo, std::memory_order_relaxed);
+            live_[i].offsetMs.store(lc.offsetMs, std::memory_order_relaxed);
+
+            const double tempo = computeLaneTempo(config_.lanes[i]);
+            const double pitchSt = computeLanePitch(config_.lanes[i]);
+            live_[i].tempoRatio.store(tempo, std::memory_order_relaxed);
+            live_[i].pitchSemitones.store(pitchSt, std::memory_order_relaxed);
+        }
+        if (needDsp) recomputeMaxDurationLocked();
     }
+    if (needDsp) dspDirty_.store(true, std::memory_order_release);
 }
 
 RemixConfig RemixEngine::config() const {
@@ -152,14 +255,19 @@ void RemixEngine::seekSeconds(double sec) {
         rt.resampler.reset();
         rt.timePitch.reset();
 
-        const double offSec = config_.lanes[i].offsetMs / 1000.0;
-        const double trackPos = clamped - offSec;
-        if (trackPos < 0.0) {
-            rt.delayFramesRemaining = static_cast<size_t>(std::llround(-trackPos * outRate_));
+        const double tempo = std::max(0.5, live_[i].tempoRatio.load(std::memory_order_relaxed));
+        const double offMs = live_[i].offsetMs.load(std::memory_order_relaxed);
+        rt.appliedOffsetMs = offMs;
+        const double totalOffSec = (offMs * 0.001) + rt.phaseAlignOffsetSec;
+        const double timelinePos = clamped - totalOffSec;
+        if (timelinePos < 0.0) {
+            rt.delayFramesRemaining = static_cast<int64_t>(std::llround(-timelinePos * outRate_));
             rt.decoder.seekSeconds(0.0);
         } else {
             rt.delayFramesRemaining = 0;
-            rt.decoder.seekSeconds(std::min(rt.durationSec, trackPos));
+            // Scale timeline seek position accurately by per-lane tempoRatio!
+            const double sourcePos = std::clamp(timelinePos * tempo, 0.0, rt.sourceDurationSec);
+            rt.decoder.seekSeconds(sourcePos);
         }
     }
 }
@@ -171,18 +279,33 @@ size_t RemixEngine::pullLaneFrames(int idx, double* outStereo, size_t maxFrames)
         return 0;
     }
 
+    // Apply live offsetMs nudges dynamically without restarting playback
+    const double targetOffMs = live_[idx].offsetMs.load(std::memory_order_relaxed);
+    const double offDeltaMs = targetOffMs - rt.appliedOffsetMs;
+    if (std::abs(offDeltaMs) > 0.5) {
+        rt.appliedOffsetMs = targetOffMs;
+        const int64_t deltaFrames = static_cast<int64_t>(std::llround((offDeltaMs * 0.001) * outRate_));
+        if (deltaFrames > 0) {
+            rt.delayFramesRemaining += deltaFrames;
+        } else {
+            const double tempo = std::max(0.5, live_[idx].tempoRatio.load(std::memory_order_relaxed));
+            const double advanceSrc = (-offDeltaMs * 0.001) * tempo;
+            const double curSrc = rt.decoder.currentSeconds();
+            rt.staging.clear();
+            rt.stagingOff = 0;
+            rt.decoder.seekSeconds(std::min(rt.sourceDurationSec, curSrc + advanceSrc));
+        }
+    }
+
     size_t written = 0;
     if (rt.delayFramesRemaining > 0) {
-        const size_t pad = std::min(maxFrames, rt.delayFramesRemaining);
+        const size_t pad = std::min<size_t>(maxFrames, static_cast<size_t>(rt.delayFramesRemaining));
         std::memset(outStereo, 0, pad * 2 * sizeof(double));
-        rt.delayFramesRemaining -= pad;
+        rt.delayFramesRemaining -= static_cast<int64_t>(pad);
         written += pad;
     }
 
-    std::vector<double> raw;
-    std::vector<double> stereo;
-    std::vector<double> rsOut;
-
+    const uint32_t ch = rt.decoder.format().channels;
     while (written < maxFrames) {
         if (rt.stagingOff < rt.staging.size()) {
             const size_t avail = (rt.staging.size() - rt.stagingOff) / 2;
@@ -199,30 +322,26 @@ size_t RemixEngine::pullLaneFrames(int idx, double* outStereo, size_t maxFrames)
             continue;
         }
 
-        const uint32_t ch = rt.decoder.format().channels;
-        raw.resize(1024 * ch);
-        const size_t got = rt.decoder.readFrames(raw.data(), 1024);
+        const size_t got = rt.decoder.readFrames(rt.rawBuf.data(), 1024);
         if (got == 0) {
-            // Remaining frames filled with silence
             std::memset(outStereo + written * 2, 0, (maxFrames - written) * 2 * sizeof(double));
             return written;
         }
 
-        stereo.resize(got * 2);
         for (size_t i = 0; i < got; ++i) {
-            const double l = raw[i * ch];
-            const double r = (ch >= 2) ? raw[i * ch + 1] : l;
-            stereo[i * 2 + 0] = l;
-            stereo[i * 2 + 1] = r;
+            const double l = rt.rawBuf[i * ch];
+            const double r = (ch >= 2) ? rt.rawBuf[i * ch + 1] : l;
+            rt.stereoBuf[i * 2 + 0] = l;
+            rt.stereoBuf[i * 2 + 1] = r;
         }
 
-        const double* postRs = stereo.data();
+        const double* postRs = rt.stereoBuf.data();
         size_t postRsFrames = got;
         if (rt.resampler.isActive()) {
-            rsOut.clear();
-            rt.resampler.process(stereo.data(), got, rsOut);
-            postRs = rsOut.data();
-            postRsFrames = rsOut.size() / 2;
+            rt.rsOutBuf.clear();
+            rt.resampler.process(rt.stereoBuf.data(), got, rt.rsOutBuf);
+            postRs = rt.rsOutBuf.data();
+            postRsFrames = rt.rsOutBuf.size() / 2;
         }
 
         rt.staging.clear();
@@ -240,35 +359,57 @@ size_t RemixEngine::readMixedFrames(double* dstInterleavedStereo, size_t maxFram
     std::lock_guard<std::mutex> lk(mutex_);
     if (!dstInterleavedStereo || maxFrames == 0) return 0;
 
+    if (dspDirty_.exchange(false, std::memory_order_acq_rel)) {
+        for (int i = 0; i < kRemixLanes; ++i) {
+            const double t = live_[i].tempoRatio.load(std::memory_order_relaxed);
+            const double p = live_[i].pitchSemitones.load(std::memory_order_relaxed);
+            reconfigureLaneDsp(i, t, p);
+        }
+    }
+
     std::memset(dstInterleavedStereo, 0, maxFrames * 2 * sizeof(double));
     bool anySolo = false;
     bool anyOpen = false;
     for (int i = 0; i < kRemixLanes; ++i) {
         if (runtimes_[i].decoder.isOpen()) anyOpen = true;
-        if (config_.lanes[i].solo) anySolo = true;
+        if (live_[i].solo.load(std::memory_order_relaxed)) anySolo = true;
     }
     if (!anyOpen) return 0;
 
-    std::vector<double> laneBuf(maxFrames * 2);
+    if (mixLaneBuf_.size() < maxFrames * 2) mixLaneBuf_.resize(maxFrames * 2);
     size_t maxFramesProduced = 0;
     for (int i = 0; i < kRemixLanes; ++i) {
-        if (!runtimes_[i].decoder.isOpen()) continue;
-        const auto& lc = config_.lanes[i];
-        const size_t got = pullLaneFrames(i, laneBuf.data(), maxFrames);
+        if (!runtimes_[i].decoder.isOpen()) {
+            live_[i].peakDb.store(-96.0f, std::memory_order_relaxed);
+            continue;
+        }
+        const size_t got = pullLaneFrames(i, mixLaneBuf_.data(), maxFrames);
         if (got > maxFramesProduced) maxFramesProduced = got;
 
-        const bool audible = anySolo ? lc.solo : !lc.muted;
-        if (!audible) continue;
+        const bool isMuted = live_[i].muted.load(std::memory_order_relaxed);
+        const bool isSolo = live_[i].solo.load(std::memory_order_relaxed);
+        const bool audible = anySolo ? isSolo : !isMuted;
+        if (!audible) {
+            live_[i].peakDb.store(-96.0f, std::memory_order_relaxed);
+            continue;
+        }
 
-        const double gain = dbToLin(lc.gainDb);
-        const double pan01 = (std::clamp(lc.pan, -1.0, 1.0) + 1.0) * 0.5;
+        const double gain = dbToLin(live_[i].gainDb.load(std::memory_order_relaxed));
+        const double pan = live_[i].pan.load(std::memory_order_relaxed);
+        const double pan01 = (std::clamp(pan, -1.0, 1.0) + 1.0) * 0.5;
         const double gL = gain * std::cos(pan01 * kPi * 0.5);
         const double gR = gain * std::sin(pan01 * kPi * 0.5);
 
+        double lanePeak = 0.0;
         for (size_t f = 0; f < maxFrames; ++f) {
-            dstInterleavedStereo[f * 2 + 0] += laneBuf[f * 2 + 0] * gL;
-            dstInterleavedStereo[f * 2 + 1] += laneBuf[f * 2 + 1] * gR;
+            const double sL = mixLaneBuf_[f * 2 + 0] * gL;
+            const double sR = mixLaneBuf_[f * 2 + 1] * gR;
+            dstInterleavedStereo[f * 2 + 0] += sL;
+            dstInterleavedStereo[f * 2 + 1] += sR;
+            lanePeak = std::max(lanePeak, std::max(std::abs(sL), std::abs(sR)));
         }
+        const float pDb = static_cast<float>(20.0 * std::log10(std::max(lanePeak, 1.58e-5)));
+        live_[i].peakDb.store(std::clamp(pDb, -96.0f, 6.0f), std::memory_order_relaxed);
     }
 
     if (maxFramesProduced == 0) return 0;

@@ -16,7 +16,7 @@ public:
 
     void seed(uint64_t s);
     void configure(const DitherConfig& config, SampleFormat outputFormat,
-                   uint32_t sampleRate, uint32_t channels);
+                   uint32_t sampleRate, uint32_t channels, uint32_t significantBits = 0);
     void reset();
 
     // Quantizes (with optional dither & error-feedback noise shaping) and packs into dst.

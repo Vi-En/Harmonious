@@ -7,9 +7,14 @@
 #include "SpectrumMeterWidget.h"
 #include "Theme.h"
 
+#include <QDragEnterEvent>
+#include <QDragMoveEvent>
+#include <QDropEvent>
+#include <QEvent>
 #include <QFontMetrics>
 #include <QFrame>
 #include <QHBoxLayout>
+#include <QMimeData>
 #include <QPushButton>
 #include <QVBoxLayout>
 
@@ -138,6 +143,11 @@ QueuePanelWidget::QueuePanelWidget(QWidget* parent)
 
     queueList_ = new QListWidget();
     queueList_->setVerticalScrollMode(QAbstractItemView::ScrollPerPixel);
+    queueList_->setAcceptDrops(true);
+    queueList_->viewport()->setAcceptDrops(true);
+    queueList_->setDropIndicatorShown(true);
+    queueList_->installEventFilter(this);
+    queueList_->viewport()->installEventFilter(this);
     SmoothScrollFilter::attach(queueList_);
     connect(queueList_, &QListWidget::itemDoubleClicked, this, [this](QListWidgetItem*) {
         emit queueItemActivated(queueList_->currentRow());
@@ -231,6 +241,20 @@ void QueuePanelWidget::setMeterSnapshot(const MeterSnapshot& snap) {
     }
 }
 
+void QueuePanelWidget::decayMetersToSilence() {
+    if (meterWidget_) meterWidget_->decayToSilence();
+    if (scopeBigWidget_) scopeBigWidget_->decayToSilence();
+}
+
+void QueuePanelWidget::setScopeDisplayMode(int mode) {
+    if (meterWidget_) {
+        meterWidget_->setDisplayMode(static_cast<SpectrumMeterWidget::Mode>(std::clamp(mode, 0, 4)));
+    }
+    if (scopeBigWidget_) {
+        scopeBigWidget_->setDisplayMode(static_cast<SpectrumMeterWidget::Mode>(std::clamp(mode, 0, 4)));
+    }
+}
+
 void QueuePanelWidget::setLyrics(const LyricsDocument& doc, const QString& trackTitle) {
     if (lyricsWidget_) lyricsWidget_->setLyrics(doc, trackTitle);
 }
@@ -242,6 +266,35 @@ void QueuePanelWidget::updateLyricPosition(double posSec) {
 void QueuePanelWidget::refreshTheme() {
     if (lyricsWidget_) lyricsWidget_->applyThemeRefresh();
     update();
+}
+
+bool QueuePanelWidget::eventFilter(QObject* watched, QEvent* event) {
+    if (queueList_ && (watched == queueList_ || watched == queueList_->viewport())) {
+        if (event->type() == QEvent::DragEnter || event->type() == QEvent::DragMove) {
+            auto* de = static_cast<QDropEvent*>(event);
+            if (de->mimeData()->hasFormat("application/x-harmonious-track-keys")
+                || de->mimeData()->hasFormat("application/x-harmonious-track-key")) {
+                de->acceptProposedAction();
+                return true;
+            }
+        } else if (event->type() == QEvent::Drop) {
+            auto* de = static_cast<QDropEvent*>(event);
+            QStringList keys;
+            if (de->mimeData()->hasFormat("application/x-harmonious-track-keys")) {
+                const QString raw = QString::fromUtf8(de->mimeData()->data("application/x-harmonious-track-keys"));
+                keys = raw.split(QLatin1Char('\n'), Qt::SkipEmptyParts);
+            } else if (de->mimeData()->hasFormat("application/x-harmonious-track-key")) {
+                const QString k = QString::fromUtf8(de->mimeData()->data("application/x-harmonious-track-key")).trimmed();
+                if (!k.isEmpty()) keys << k;
+            }
+            if (!keys.isEmpty()) {
+                de->acceptProposedAction();
+                emit tracksDroppedToQueue(keys);
+                return true;
+            }
+        }
+    }
+    return QWidget::eventFilter(watched, event);
 }
 
 } // namespace harmonious::ui

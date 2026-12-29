@@ -2,7 +2,10 @@
 #include "IconEngine.h"
 #include "Theme.h"
 
+#include <QMimeData>
+#include <QSet>
 #include <QString>
+#include <QStringList>
 #include <algorithm>
 #include <cmath>
 
@@ -172,6 +175,35 @@ QVariant TrackTableModel::headerData(int section, Qt::Orientation orientation, i
         }
     }
     return {};
+}
+
+Qt::ItemFlags TrackTableModel::flags(const QModelIndex& index) const {
+    Qt::ItemFlags f = QAbstractTableModel::flags(index);
+    if (index.isValid()) f |= Qt::ItemIsDragEnabled;
+    return f;
+}
+
+QStringList TrackTableModel::mimeTypes() const {
+    return {QStringLiteral("application/x-harmonious-track-key"),
+            QStringLiteral("application/x-harmonious-track-keys")};
+}
+
+QMimeData* TrackTableModel::mimeData(const QModelIndexList& indexes) const {
+    if (indexes.isEmpty()) return nullptr;
+    QStringList keys;
+    QSet<int> seenRows;
+    for (const QModelIndex& idx : indexes) {
+        if (!idx.isValid() || seenRows.contains(idx.row())) continue;
+        seenRows.insert(idx.row());
+        if (const TrackRecord* t = trackAt(idx.row())) {
+            keys.push_back(QString::fromStdString(t->effectiveKey()));
+        }
+    }
+    if (keys.isEmpty()) return nullptr;
+    auto* md = new QMimeData();
+    md->setData(QStringLiteral("application/x-harmonious-track-key"), keys.first().toUtf8());
+    md->setData(QStringLiteral("application/x-harmonious-track-keys"), keys.join(QLatin1Char('\n')).toUtf8());
+    return md;
 }
 
 void TrackTableModel::sort(int column, Qt::SortOrder order) {

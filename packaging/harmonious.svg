@@ -1,18 +1,9 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
-  <defs>
-    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#141923"/>
-      <stop offset="100%" stop-color="#0B0E14"/>
-    </linearGradient>
-    <linearGradient id="accent" x1="0%" y1="100%" x2="100%" y2="0%">
-      <stop offset="0%" stop-color="#2DD4BF"/>
-      <stop offset="55%" stop-color="#38BDF8"/>
-      <stop offset="100%" stop-color="#F5A623"/>
-    </linearGradient>
-  </defs>
-  <rect x="8" y="8" width="240" height="240" rx="52" fill="url(#bg)" stroke="#2A3342" stroke-width="6"/>
-  <circle cx="128" cy="128" r="82" fill="none" stroke="#1E293B" stroke-width="6"/>
-  <path d="M56 128 C78 128, 84 68, 104 68 C122 68, 124 188, 142 188 C160 188, 168 92, 186 92 C196 92, 198 128, 204 128"
-        fill="none" stroke="url(#accent)" stroke-width="14" stroke-linecap="round" stroke-linejoin="round"/>
-  <circle cx="128" cy="46" r="7" fill="#F5A623"/>
+  <rect x="10" y="10" width="236" height="236" rx="48" fill="#0D0E11" stroke="#262A33" stroke-width="4"/>
+  <circle cx="128" cy="128" r="78" fill="none" stroke="#2E333E" stroke-width="5"/>
+  <circle cx="128" cy="128" r="46" fill="none" stroke="#3B414E" stroke-width="3"/>
+  <circle cx="128" cy="128" r="14" fill="#E8501A"/>
+  <path d="M56 128 C78 128, 84 74, 102 74 C118 74, 122 182, 140 182 C158 182, 166 96, 184 96 C192 96, 196 128, 200 128"
+        fill="none" stroke="#EEF0F4" stroke-width="10" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="188" cy="68" r="6" fill="#E8501A"/>
 </svg>

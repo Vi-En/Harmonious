@@ -29,6 +29,8 @@ public:
 
     void setPixmap(const QPixmap& pm) {
         pixmap_ = pm;
+        cachedDpr_ = 0.0;
+        cachedScaled_ = QPixmap();
         update();
     }
 
@@ -46,14 +48,19 @@ protected:
         p.save();
         p.setClipPath(clip);
         if (!pixmap_.isNull()) {
-            const QPixmap scaled = pixmap_.scaled(size() * devicePixelRatioF(),
+            const double dpr = devicePixelRatioF();
+            if (cachedScaled_.isNull() || std::abs(cachedDpr_ - dpr) > 0.01) {
+                const int phys = std::max(1, static_cast<int>(std::ceil(48.0 * dpr)));
+                const QPixmap sc = pixmap_.scaled(QSize(phys, phys),
                                                   Qt::KeepAspectRatioByExpanding,
                                                   Qt::SmoothTransformation);
-            QRectF src((scaled.width() - width() * devicePixelRatioF()) * 0.5,
-                       (scaled.height() - height() * devicePixelRatioF()) * 0.5,
-                       width() * devicePixelRatioF(),
-                       height() * devicePixelRatioF());
-            p.drawPixmap(QRectF(rect()), scaled, src);
+                const int sx = std::max(0, (sc.width() - phys) / 2);
+                const int sy = std::max(0, (sc.height() - phys) / 2);
+                cachedScaled_ = sc.copy(sx, sy, phys, phys);
+                cachedScaled_.setDevicePixelRatio(dpr);
+                cachedDpr_ = dpr;
+            }
+            p.drawPixmap(QRectF(rect()), cachedScaled_, QRectF(0, 0, cachedScaled_.width(), cachedScaled_.height()));
         } else {
             p.fillRect(rect(), pal.bgSurface);
             paintIcon(p, IconId::AudioDisc, r.adjusted(13, 13, -13, -13), pal.textMuted, 1.4);
@@ -70,6 +77,8 @@ protected:
 
 private:
     QPixmap pixmap_;
+    QPixmap cachedScaled_;
+    double cachedDpr_ = 0.0;
 };
 
 // State-cached custom-painted Signal Path indicator (ZERO per-frame setStyleSheet calls!).

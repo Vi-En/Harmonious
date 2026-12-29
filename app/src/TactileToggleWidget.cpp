@@ -2,6 +2,7 @@
 #include "Theme.h"
 
 #include <QFontMetrics>
+#include <QKeyEvent>
 #include <QMouseEvent>
 #include <QPainter>
 
@@ -14,7 +15,7 @@ TactileToggleWidget::TactileToggleWidget(const QString& label, QWidget* parent)
     : QWidget(parent), label_(label) {
     setCursor(Qt::PointingHandCursor);
     setAttribute(Qt::WA_Hover, true);
-    setFocusPolicy(Qt::TabFocus);
+    setFocusPolicy(Qt::StrongFocus);
     setFixedHeight(24);
     QFontMetrics fm(makeUiFont(12, QFont::Medium));
     setMinimumWidth(36 + (label_.isEmpty() ? 0 : fm.horizontalAdvance(label_) + 10));
@@ -77,6 +78,13 @@ void TactileToggleWidget::paintEvent(QPaintEvent*) {
         : QColor(255, 255, 255, 24);
 
     const QRectF track(0.5, 3.0, 34.0, 18.0);
+    if (hasFocus()) {
+        QColor ring = onCol;
+        ring.setAlphaF(0.45);
+        p.setPen(QPen(ring, 1.5));
+        p.setBrush(Qt::NoBrush);
+        p.drawRoundedRect(track.adjusted(-2.0, -2.0, 2.0, 2.0), 11.0, 11.0);
+    }
     const QColor trackFill = lerpColor(offCol, onCol, t);
     const QColor borderCol = lerpColor(lerpColor(pal.hairline, pal.hairlineStrong, h), onCol, t);
 
@@ -111,6 +119,15 @@ void TactileToggleWidget::mousePressEvent(QMouseEvent* event) {
     if (event->button() == Qt::LeftButton) {
         setChecked(!checked_, true);
     }
+}
+
+void TactileToggleWidget::keyPressEvent(QKeyEvent* event) {
+    if (event->key() == Qt::Key_Space || event->key() == Qt::Key_Return || event->key() == Qt::Key_Enter) {
+        setChecked(!checked_, true);
+        event->accept();
+        return;
+    }
+    QWidget::keyPressEvent(event);
 }
 
 } // namespace harmonious::ui

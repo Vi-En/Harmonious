@@ -14,6 +14,7 @@
 #include <QProcess>
 #include <QSslSocket>
 #include <QTemporaryDir>
+#include <QTimer>
 #include <QUrl>
 
 namespace harmonious::ui {
@@ -39,7 +40,16 @@ QString readJsonId(const QString& jsonPath) {
 } // namespace
 
 ModuleManager::ModuleManager(QObject* parent)
-    : QObject(parent), nam_(new QNetworkAccessManager(this)), catalog_(defaultCatalog()) {}
+    : QObject(parent), nam_(new QNetworkAccessManager(this)),
+      inactivityTimer_(new QTimer(this)), catalog_(defaultCatalog()) {
+    inactivityTimer_->setSingleShot(true);
+    inactivityTimer_->setInterval(60000); // 60 s inactivity timeout (safe for 185-500 MB ONNX downloads!)
+    connect(inactivityTimer_, &QTimer::timeout, this, [this]() {
+        if (activeDownload_) {
+            activeDownload_->abort();
+        }
+    });
+}
 
 QString ModuleManager::modulesRoot() {
     return SettingsStore::modulesRootDir();
@@ -229,24 +239,33 @@ void ModuleManager::installFromRemote(const QString& id) {
     QNetworkRequest req{QUrl(d.downloadUrl)};
     req.setHeader(QNetworkRequest::UserAgentHeader, QString::fromLatin1(kModuleUserAgent));
     req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
-    req.setTransferTimeout(120000);
 
+    activeDownloadId_ = id;
     activeDownload_ = nam_->get(req);
+    inactivityTimer_->start();
     connect(activeDownload_, &QNetworkReply::readyRead, this, [this, outFile]() {
-        if (activeDownload_) outFile->write(activeDownload_->readAll());
+        if (activeDownload_) {
+            inactivityTimer_->start();
+            outFile->write(activeDownload_->readAll());
+        }
     });
     connect(activeDownload_, &QNetworkReply::downloadProgress, this, [this, id](qint64 recv, qint64 tot) {
+        inactivityTimer_->start();
         emit installProgress(id, recv, tot);
     });
     connect(activeDownload_, &QNetworkReply::finished, this, [this, id, d, outFile, tmpPath]() {
+        inactivityTimer_->stop();
         QNetworkReply* reply = activeDownload_;
         activeDownload_ = nullptr;
+        activeDownloadId_.clear();
         outFile->write(reply->readAll());
         outFile->close();
         outFile->deleteLater();
 
         const bool netOk = (reply->error() == QNetworkReply::NoError);
-        const QString netErr = reply->errorString();
+        const QString netErr = (reply->error() == QNetworkReply::OperationCanceledError)
+            ? QStringLiteral("Download cancelled or timed out due to inactivity.")
+            : reply->errorString();
         reply->deleteLater();
 
         if (!netOk) {
@@ -259,6 +278,13 @@ void ModuleManager::installFromRemote(const QString& id) {
         QFile::remove(tmpPath);
         emit installFinished(id, ok, ok ? QString("Installed %1 v%2.").arg(d.name, installedVersion(id)) : err);
     });
+}
+
+void ModuleManager::cancelInstall(const QString& id) {
+    if (activeDownload_ && (id.isEmpty() || activeDownloadId_ == id)) {
+        inactivityTimer_->stop();
+        activeDownload_->abort();
+    }
 }
 
 bool ModuleManager::installFromTarball(const QString& id,

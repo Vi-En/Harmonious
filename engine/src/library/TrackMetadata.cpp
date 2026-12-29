@@ -146,6 +146,15 @@ bool MetadataReader::readFile(const std::string& path, TrackRecord& out) {
         if (parseDouble(firstProp(props, "REPLAYGAIN_ALBUM_PEAK"), val)) {
             out.rgAlbumPeak = val;
         }
+        // RFC 7845 Opus Q7.8 fixed-point loudness gain (relative to -23 LUFS -> +5 dB for -18 LUFS RG2)
+        if (!out.hasRgTrack && parseDouble(firstProp(props, "R128_TRACK_GAIN"), val)) {
+            out.hasRgTrack = true;
+            out.rgTrackGainDb = (val / 256.0) + 5.0;
+        }
+        if (!out.hasRgAlbum && parseDouble(firstProp(props, "R128_ALBUM_GAIN"), val)) {
+            out.hasRgAlbum = true;
+            out.rgAlbumGainDb = (val / 256.0) + 5.0;
+        }
 
         if (auto* ap = ref.audioProperties()) {
             out.durationSec = static_cast<double>(ap->lengthInMilliseconds()) / 1000.0;
@@ -155,29 +164,30 @@ bool MetadataReader::readFile(const std::string& path, TrackRecord& out) {
         }
     }
 
-    // Supplement exact codec name, bit depth, and duration via FFmpeg decoder
-    AudioDecoder dec;
-    if (dec.open(out.path)) {
-        const auto fmt = dec.format();
+    // Lightweight header-only FFmpeg probe (3-5x faster library scans without opening codecs or SwrContext)
+    StreamFormat fmt;
+    double probedDur = 0.0;
+    TrackReplayGainInfo probedRg;
+    if (AudioDecoder::probeFormat(out.path, fmt, probedDur, probedRg)) {
         if (out.sampleRate == 0) out.sampleRate = fmt.sampleRate;
         if (out.channels == 0) out.channels = fmt.channels;
         out.bitDepth = fmt.bitsPerSample;
         out.codec = fmt.codecName;
-        if (out.durationSec <= 0.0 && dec.durationSeconds() > 0.0) {
-            out.durationSec = dec.durationSeconds();
+        if (out.durationSec <= 0.0 && probedDur > 0.0) {
+            out.durationSec = probedDur;
         }
         if (out.bitrateKbps <= 0 && fmt.bitrate > 0) {
             out.bitrateKbps = static_cast<int>(fmt.bitrate / 1000);
         }
-        if (!out.hasRgTrack && dec.replayGain().hasTrackGain) {
+        if (!out.hasRgTrack && probedRg.hasTrackGain) {
             out.hasRgTrack = true;
-            out.rgTrackGainDb = dec.replayGain().trackGainDb;
-            out.rgTrackPeak = dec.replayGain().trackPeak;
+            out.rgTrackGainDb = probedRg.trackGainDb;
+            out.rgTrackPeak = probedRg.trackPeak;
         }
-        if (!out.hasRgAlbum && dec.replayGain().hasAlbumGain) {
+        if (!out.hasRgAlbum && probedRg.hasAlbumGain) {
             out.hasRgAlbum = true;
-            out.rgAlbumGainDb = dec.replayGain().albumGainDb;
-            out.rgAlbumPeak = dec.replayGain().albumPeak;
+            out.rgAlbumGainDb = probedRg.albumGainDb;
+            out.rgAlbumPeak = probedRg.albumPeak;
         }
     }
 

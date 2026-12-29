@@ -46,6 +46,7 @@ private:
     double yToDb(double y) const;
     int hitTestHandle(const QPointF& pos) const;
     void rebuildGridCache();
+    void rebuildCurveCache();
     void startAnim();
 
     ParametricEqConfig config_;
@@ -60,10 +61,12 @@ private:
     std::array<float, kSpectrumBins> smoothSpec_{};
 
     QPixmap gridCache_;
+    QPixmap curveCache_;
     QSize cachedSize_;
     double cachedDpr_ = 0.0;
     ThemeMode cachedTheme_ = ThemeMode::ObsidianStudio;
     bool cacheDirty_ = true;
+    bool curveCacheDirty_ = true;
 
     SpringValue hoverGlow_{0.0, SpringParams::Snappy()};
     uint64_t animSub_ = 0;

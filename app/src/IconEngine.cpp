@@ -1,5 +1,6 @@
 #include "IconEngine.h"
 
+#include <QIconEngine>
 #include <QPainterPath>
 #include <QPixmap>
 
@@ -530,13 +531,47 @@ void paintIcon(QPainter& p,
     p.restore();
 }
 
+namespace {
+class VectorIconEngine : public QIconEngine {
+public:
+    VectorIconEngine(IconId id, const QColor& color) : id_(id), color_(color) {}
+
+    void paint(QPainter* painter, const QRect& rect, QIcon::Mode mode, QIcon::State) override {
+        if (!painter) return;
+        QColor c = color_;
+        if (mode == QIcon::Disabled) c.setAlphaF(c.alphaF() * 0.4);
+        paintIcon(*painter, id_, QRectF(rect), c, 1.5);
+    }
+
+    QPixmap pixmap(const QSize& size, QIcon::Mode mode, QIcon::State state) override {
+        return scaledPixmap(size, mode, state, 2.0);
+    }
+
+    QPixmap scaledPixmap(const QSize& size, QIcon::Mode mode, QIcon::State, qreal scale) override {
+        const qreal dpr = std::max<qreal>(1.0, scale);
+        const int pw = std::max(1, static_cast<int>(std::ceil(size.width() * dpr)));
+        const int ph = std::max(1, static_cast<int>(std::ceil(size.height() * dpr)));
+        QPixmap pm(pw, ph);
+        pm.setDevicePixelRatio(dpr);
+        pm.fill(Qt::transparent);
+        QPainter p(&pm);
+        QColor c = color_;
+        if (mode == QIcon::Disabled) c.setAlphaF(c.alphaF() * 0.4);
+        paintIcon(p, id_, QRectF(0, 0, size.width(), size.height()), c, 1.5);
+        return pm;
+    }
+
+    QIconEngine* clone() const override { return new VectorIconEngine(id_, color_); }
+
+private:
+    IconId id_;
+    QColor color_;
+};
+} // namespace
+
 QIcon makeVectorIcon(IconId id, const QColor& color, int size) {
-    QPixmap pm(size * 2, size * 2);
-    pm.setDevicePixelRatio(2.0);
-    pm.fill(Qt::transparent);
-    QPainter p(&pm);
-    paintIcon(p, id, QRectF(0, 0, size, size), color, 1.5);
-    return QIcon(pm);
+    (void)size;
+    return QIcon(new VectorIconEngine(id, color));
 }
 
 } // namespace harmonious::ui

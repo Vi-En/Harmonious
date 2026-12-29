@@ -6,6 +6,15 @@ Comment=100% offline 64-bit reference music suite with bit-perfect ALSA/PipeWire
 Exec=harmonious %U
 Icon=harmonious
 Terminal=false
-Categories=AudioVideo;Audio;Player;
-MimeType=audio/flac;audio/x-wav;audio/wav;audio/mpeg;audio/ogg;audio/opus;audio/x-wavpack;audio/x-ape;audio/mp4;audio/aac;application/x-cue;
+Categories=AudioVideo;Audio;Player;Music;
+MimeType=audio/flac;audio/x-wav;audio/wav;audio/mpeg;audio/mp4;audio/ogg;audio/opus;audio/x-aiff;audio/x-wavpack;audio/x-ape;audio/aac;audio/dsd;audio/x-dsd;application/x-cue;audio/x-cue;
 StartupWMClass=harmonious
+Actions=PlayPause;Next;
+
+[Desktop Action PlayPause]
+Name=Play / Pause
+Exec=dbus-send --session --type=method_call --dest=org.mpris.MediaPlayer2.harmonious /org/mpris/MediaPlayer2 org.mpris.MediaPlayer2.Player.PlayPause
+
+[Desktop Action Next]
+Name=Next Track
+Exec=dbus-send --session --type=method_call --dest=org.mpris.MediaPlayer2.harmonious /org/mpris/MediaPlayer2 org.mpris.MediaPlayer2.Player.Next

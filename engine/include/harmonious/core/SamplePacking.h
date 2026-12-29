@@ -117,9 +117,10 @@ inline void packDoubleToBuffer(const double* src, void* dst, size_t samples, Sam
         break;
     }
     case SampleFormat::S24LE: {
-        auto* p = static_cast<int32_t*>(dst);
+        auto* p = static_cast<uint32_t*>(dst);
         for (size_t i = 0; i < samples; ++i) {
-            p[i] = packS24(src[i]);
+            // ALSA SND_PCM_FORMAT_S24_LE / SPA S24_32_LE require bits 24..31 strictly zero-padded.
+            p[i] = static_cast<uint32_t>(packS24(src[i])) & 0x00FFFFFFu;
         }
         break;
     }

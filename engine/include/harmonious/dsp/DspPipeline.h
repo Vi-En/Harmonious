@@ -34,7 +34,9 @@ public:
     void configure(const DspConfig& config,
                    const StreamFormat& sourceFormat,
                    const StreamFormat& outputFormat,
-                   const TrackReplayGainInfo& rgInfo = {});
+                   const TrackReplayGainInfo& rgInfo = {},
+                   bool hardwareVolumeActive = false,
+                   bool isPipeWire = false);
 
     void resetState();
     void resetClipIndicators();
@@ -55,7 +57,7 @@ public:
 
     double effectiveReplayGainDb() const { return effectiveRgDb_; }
     const ParametricEq& eq() const { return eq_; }
-    const ConvolverInfo& convolverInfo() const { return convolver_.info(); }
+    ConvolverInfo convolverInfo() const { return convolver_.info(); }
 
 private:
     void updateMeters(const double* data, size_t frames, uint32_t channels, uint32_t sampleRate);
@@ -67,8 +69,15 @@ private:
     StreamFormat outputFormat_{};
     TrackReplayGainInfo rgInfo_{};
     bool bitPerfectActive_ = false;
+    bool hardwareVolumeActive_ = false;
+    bool isPipeWire_ = false;
     double effectiveRgDb_ = 0.0;
-    double preampLinear_ = 1.0;
+    double targetPreampLinear_ = 1.0;
+    double currentPreampLinear_ = 1.0;
+    double targetGainL_ = 1.0;
+    double currentGainL_ = 1.0;
+    double targetGainR_ = 1.0;
+    double currentGainR_ = 1.0;
     double targetVolumeLinear_ = 1.0;
     double currentVolumeLinear_ = 1.0;
     double volumeSmoothCoeff_ = 0.0;

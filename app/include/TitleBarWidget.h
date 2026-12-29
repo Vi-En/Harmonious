@@ -17,6 +17,7 @@ public:
     void updateMaximizeIcon(bool maximized);
 
 signals:
+    void miniPlayerRequested();
     void minimizeRequested();
     void maximizeToggleRequested();
     void closeRequested();
@@ -24,14 +25,20 @@ signals:
 protected:
     void paintEvent(QPaintEvent* event) override;
     void mousePressEvent(QMouseEvent* event) override;
+    void mouseMoveEvent(QMouseEvent* event) override;
+    void mouseReleaseEvent(QMouseEvent* event) override;
     void mouseDoubleClickEvent(QMouseEvent* event) override;
 
 private:
     QLabel* titleLabel_ = nullptr;
     QLabel* contextLabel_ = nullptr;
+    IconButton* miniBtn_ = nullptr;
     IconButton* minBtn_ = nullptr;
     IconButton* maxBtn_ = nullptr;
     IconButton* closeBtn_ = nullptr;
+    bool dragCandidate_ = false;
+    bool dragStarted_ = false;
+    QPoint dragPressGlobal_;
 };
 
 } // namespace harmonious::ui

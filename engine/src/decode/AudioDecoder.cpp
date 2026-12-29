@@ -56,6 +56,13 @@ void scanDictForReplayGain(AVDictionary* dict, TrackReplayGainInfo& rg) {
             rg.hasAlbumGain = true;
         } else if (key == "replaygain_album_peak") {
             rg.albumPeak = val;
+        } else if (key == "r128_track_gain" && !rg.hasTrackGain) {
+            // RFC 7845 Opus Q7.8 fixed-point gain (relative to -23 LUFS; shift +5 dB for -18 LUFS RG reference).
+            rg.trackGainDb = (val / 256.0) + 5.0;
+            rg.hasTrackGain = true;
+        } else if (key == "r128_album_gain" && !rg.hasAlbumGain) {
+            rg.albumGainDb = (val / 256.0) + 5.0;
+            rg.hasAlbumGain = true;
         }
     }
 }
@@ -89,6 +96,66 @@ bool AudioDecoder::isLocalRegularFile(const std::string& path) {
     if (path.find("://") != std::string::npos) return false;
     std::error_code ec;
     return fs::is_regular_file(path, ec) && !ec;
+}
+
+bool AudioDecoder::probeFormat(const std::string& path,
+                               StreamFormat& outFmt,
+                               double& outDurationSec,
+                               TrackReplayGainInfo& outRg) {
+    outFmt = {};
+    outDurationSec = 0.0;
+    outRg = {};
+    if (!isLocalRegularFile(path)) return false;
+
+    AVFormatContext* fmtCtx = nullptr;
+    AVDictionary* openOpts = nullptr;
+    av_dict_set(&openOpts, "protocol_whitelist", "file", 0);
+    const int openRc = avformat_open_input(&fmtCtx, path.c_str(), nullptr, &openOpts);
+    av_dict_free(&openOpts);
+    if (openRc < 0 || !fmtCtx) return false;
+
+    if (avformat_find_stream_info(fmtCtx, nullptr) < 0) {
+        avformat_close_input(&fmtCtx);
+        return false;
+    }
+
+    int streamIdx = av_find_best_stream(fmtCtx, AVMEDIA_TYPE_AUDIO, -1, -1, nullptr, 0);
+    if (streamIdx < 0) {
+        avformat_close_input(&fmtCtx);
+        return false;
+    }
+
+    const AVStream* st = fmtCtx->streams[streamIdx];
+    const AVCodecParameters* par = st->codecpar;
+    const AVCodecDescriptor* desc = avcodec_descriptor_get(par->codec_id);
+    const std::string codecName = (desc && desc->name) ? desc->name : "";
+    const bool isDsd = codecName.rfind("dsd_", 0) == 0;
+
+    uint32_t bits = static_cast<uint32_t>(
+        par->bits_per_raw_sample > 0 ? par->bits_per_raw_sample :
+        par->bits_per_coded_sample > 0 ? par->bits_per_coded_sample :
+        av_get_bytes_per_sample(static_cast<AVSampleFormat>(par->format)) * 8);
+    if (isDsd) bits = 1;
+
+    outFmt.sampleRate = static_cast<uint32_t>(par->sample_rate > 0 ? par->sample_rate : 0);
+    outFmt.channels = static_cast<uint32_t>(par->ch_layout.nb_channels > 0 ? par->ch_layout.nb_channels : 0);
+    outFmt.bitsPerSample = bits;
+    outFmt.sampleFormat = avSampleFmtToHarmonious(static_cast<AVSampleFormat>(par->format), bits);
+    outFmt.codecName = codecName;
+    outFmt.bitrate = par->bit_rate > 0 ? par->bit_rate : fmtCtx->bit_rate;
+    outFmt.isDsd = isDsd;
+
+    if (fmtCtx->duration > 0) {
+        outDurationSec = static_cast<double>(fmtCtx->duration) / static_cast<double>(AV_TIME_BASE);
+    } else if (st->duration > 0 && st->time_base.den > 0) {
+        outDurationSec = static_cast<double>(st->duration) * av_q2d(st->time_base);
+    }
+
+    scanDictForReplayGain(fmtCtx->metadata, outRg);
+    scanDictForReplayGain(st->metadata, outRg);
+
+    avformat_close_input(&fmtCtx);
+    return outFmt.isValid();
 }
 
 AudioDecoder::AudioDecoder() = default;
@@ -275,6 +342,9 @@ void AudioDecoder::close() {
     segmentStartFrame_ = 0;
     segmentEndFrame_ = 0;
     framesRead_ = 0;
+    needPtsCheck_ = false;
+    seekTargetAbsFrame_ = 0;
+    pendingDiscardFrames_ = 0;
     format_ = {};
     replayGain_ = {};
     path_.clear();
@@ -297,6 +367,27 @@ bool AudioDecoder::decodeNextPacket() {
                 continue;
             }
 
+            if (needPtsCheck_ && audioStreamIndex_ >= 0 && format_.sampleRate > 0) {
+                const AVStream* st = fmtCtx_->streams[audioStreamIndex_];
+                const int64_t rawTs = (frame_->best_effort_timestamp != AV_NOPTS_VALUE)
+                    ? frame_->best_effort_timestamp
+                    : frame_->pts;
+                if (rawTs != AV_NOPTS_VALUE && st->time_base.den > 0) {
+                    const double ptsSec = static_cast<double>(rawTs) * av_q2d(st->time_base);
+                    const int64_t ptsAbsFrame = static_cast<int64_t>(
+                        std::llround(ptsSec * static_cast<double>(format_.sampleRate)));
+                    const int64_t delta = seekTargetAbsFrame_ - ptsAbsFrame;
+                    if (delta > 0 && delta < static_cast<int64_t>(format_.sampleRate) * 30) {
+                        pendingDiscardFrames_ = delta;
+                    } else {
+                        pendingDiscardFrames_ = 0;
+                    }
+                } else {
+                    pendingDiscardFrames_ = 0;
+                }
+                needPtsCheck_ = false;
+            }
+
             const int outCap = swr_get_out_samples(swrCtx_, inSamples) + 32;
             pending_.resize(static_cast<size_t>(outCap) * format_.channels);
             uint8_t* outPtrs[1] = {reinterpret_cast<uint8_t*>(pending_.data())};
@@ -306,8 +397,17 @@ bool AudioDecoder::decodeNextPacket() {
             const int converted = swr_convert(swrCtx_, outPtrs, outCap, inPtrs, inSamples);
             av_frame_unref(frame_);
             if (converted > 0) {
+                size_t startFrame = 0;
+                if (pendingDiscardFrames_ > 0) {
+                    const int64_t drop = std::min<int64_t>(pendingDiscardFrames_, converted);
+                    startFrame = static_cast<size_t>(drop);
+                    pendingDiscardFrames_ -= drop;
+                    if (startFrame >= static_cast<size_t>(converted)) {
+                        continue; // entire decoded frame precedes seek target
+                    }
+                }
                 pending_.resize(static_cast<size_t>(converted) * format_.channels);
-                pendingOffset_ = 0;
+                pendingOffset_ = startFrame * format_.channels;
                 return true;
             }
             continue;
@@ -410,6 +510,9 @@ bool AudioDecoder::seekSeconds(double seconds) {
     pendingOffset_ = 0;
     eof_ = false;
     framesRead_ = static_cast<int64_t>(std::llround(localClamped * static_cast<double>(format_.sampleRate)));
+    seekTargetAbsFrame_ = static_cast<int64_t>(std::llround(absTarget * static_cast<double>(format_.sampleRate)));
+    pendingDiscardFrames_ = 0;
+    needPtsCheck_ = true;
     return true;
 }
 

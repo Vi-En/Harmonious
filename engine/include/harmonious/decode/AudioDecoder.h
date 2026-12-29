@@ -50,6 +50,11 @@ public:
     bool seekSeconds(double seconds);
 
     static bool isLocalRegularFile(const std::string& path);
+    // Fast header-only probe (no codec open or SwrContext allocation) for library scanning.
+    static bool probeFormat(const std::string& path,
+                            StreamFormat& outFmt,
+                            double& outDurationSec,
+                            TrackReplayGainInfo& outRg);
 
 private:
     void parseReplayGainTags();
@@ -75,6 +80,9 @@ private:
     int64_t segmentStartFrame_ = 0;
     int64_t segmentEndFrame_ = 0;
     int64_t framesRead_ = 0;
+    bool needPtsCheck_ = false;
+    int64_t seekTargetAbsFrame_ = 0;
+    int64_t pendingDiscardFrames_ = 0;
 
     std::vector<double> pending_;
     size_t pendingOffset_ = 0;

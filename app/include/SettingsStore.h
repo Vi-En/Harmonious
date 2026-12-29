@@ -3,6 +3,7 @@
 #include "harmonious/dsp/DspConfig.h"
 
 #include <QByteArray>
+#include <QMap>
 #include <QString>
 #include <QStringList>
 
@@ -26,6 +27,9 @@ struct AppSettings {
     int stemCacheLimitGb = 4;
     bool useDiscreteGpu = false;
     int remixShifts = 0;
+    bool closeToTray = false;
+    // Per-output-device auto-switching DSP preset binding (deviceId -> presetName)
+    QMap<QString, QString> devicePresetMap;
 };
 
 class SettingsStore {

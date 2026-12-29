@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <vector>
 
 namespace harmonious {
@@ -43,8 +44,10 @@ private:
     double ceilingLinear_ = 0.96605; // -0.3 dBFS
     double limReleaseCoeff_ = 0.0;
     size_t lookaheadFrames_ = 1;
+    size_t maxLookaheadCap_ = 0;
     std::vector<double> delayBuf_;
-    std::vector<double> peakRing_;
+    std::deque<std::pair<uint64_t, double>> peakDeque_; // O(1) monotonic sliding-window max
+    uint64_t limSampleIdx_ = 0;
     size_t delayWrite_ = 0;
     double limGain_ = 1.0;
     double lastLimGrDb_ = 0.0;

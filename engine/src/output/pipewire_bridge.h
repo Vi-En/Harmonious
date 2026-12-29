@@ -30,6 +30,8 @@ void harmonious_pw_pause(HarmoniousPwHandle* h, int paused);
 void harmonious_pw_flush(HarmoniousPwHandle* h);
 void harmonious_pw_drain(HarmoniousPwHandle* h);
 double harmonious_pw_latency_ms(const HarmoniousPwHandle* h);
+uint64_t harmonious_pw_xruns(const HarmoniousPwHandle* h);
+size_t harmonious_pw_ring_align_chunk(size_t availBytes, size_t remainBytes, size_t frameBytes);
 void harmonious_pw_close(HarmoniousPwHandle* h);
 
 int harmonious_pw_list_sinks(HarmoniousPwSinkInfo* outSinks, int maxSinks);

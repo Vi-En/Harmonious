@@ -5,7 +5,7 @@ ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 DIST_DIR="${ROOT_DIR}/dist"
 STAGE="${DIST_DIR}/harmonious-module-soulseek"
 OUT_TAR="${DIST_DIR}/harmonious-module-soulseek.tar.gz"
-VERSION="1.0.0"
+VERSION="4.0.0"
 
 mkdir -p "${DIST_DIR}"
 rm -rf "${STAGE}" "${OUT_TAR}"

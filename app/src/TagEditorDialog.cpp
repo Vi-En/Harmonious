@@ -153,4 +153,106 @@ void TagEditorDialog::onSave() {
     accept();
 }
 
+bool TagEditorDialog::execBatch(const std::vector<TrackRecord>& tracks,
+                                std::vector<TrackRecord>& outUpdated,
+                                QWidget* parent) {
+    outUpdated.clear();
+    if (tracks.empty()) return false;
+
+    QDialog dlg(parent);
+    dlg.setWindowTitle(QString("Edit Tags (Batch — %1 Tracks)").arg(tracks.size()));
+    dlg.setMinimumWidth(460);
+    auto* root = new QVBoxLayout(&dlg);
+    root->setContentsMargins(22, 20, 22, 18);
+    root->setSpacing(12);
+
+    auto* title = new QLabel(QString("Batch Edit (%1 Tracks)").arg(tracks.size()));
+    title->setObjectName("viewTitle");
+    root->addWidget(title);
+
+    auto* hint = new QLabel("Leave fields blank to keep each track's existing tag. Set year or disc > 0 to apply.");
+    hint->setObjectName("subtle");
+    hint->setWordWrap(true);
+    root->addWidget(hint);
+
+    auto* form = new QFormLayout();
+    form->setSpacing(8);
+    auto makeEdit = []() {
+        auto* e = new QLineEdit();
+        e->setPlaceholderText("<Keep existing>");
+        return e;
+    };
+    auto* artistEdit = makeEdit();
+    auto* albumArtistEdit = makeEdit();
+    auto* albumEdit = makeEdit();
+    auto* composerEdit = makeEdit();
+    auto* genreEdit = makeEdit();
+    auto* yearSpin = new QSpinBox();
+    yearSpin->setRange(0, 2100);
+    yearSpin->setSpecialValueText("<Keep existing>");
+    yearSpin->setValue(0);
+    auto* discSpin = new QSpinBox();
+    discSpin->setRange(0, 99);
+    discSpin->setSpecialValueText("<Keep existing>");
+    discSpin->setValue(0);
+
+    form->addRow("Artist", artistEdit);
+    form->addRow("Album Artist", albumArtistEdit);
+    form->addRow("Album", albumEdit);
+    form->addRow("Composer", composerEdit);
+    form->addRow("Genre", genreEdit);
+    form->addRow("Year", yearSpin);
+    form->addRow("Disc", discSpin);
+    root->addLayout(form);
+
+    auto* btns = new QHBoxLayout();
+    btns->addStretch();
+    auto* cancelBtn = new QPushButton("Cancel");
+    auto* saveBtn = new QPushButton("Apply to Selected");
+    saveBtn->setObjectName("primaryBtn");
+    saveBtn->setDefault(true);
+    QObject::connect(cancelBtn, &QPushButton::clicked, &dlg, &QDialog::reject);
+    QObject::connect(saveBtn, &QPushButton::clicked, &dlg, &QDialog::accept);
+    btns->addWidget(cancelBtn);
+    btns->addWidget(saveBtn);
+    root->addLayout(btns);
+
+    if (dlg.exec() != QDialog::Accepted) return false;
+
+    const QString artist = artistEdit->text().trimmed();
+    const QString albumArtist = albumArtistEdit->text().trimmed();
+    const QString album = albumEdit->text().trimmed();
+    const QString composer = composerEdit->text().trimmed();
+    const QString genre = genreEdit->text().trimmed();
+    const int year = yearSpin->value();
+    const int disc = discSpin->value();
+
+    int failures = 0;
+    QString lastErr;
+    for (TrackRecord tr : tracks) {
+        if (tr.isCueTrack) continue;
+        bool changed = false;
+        if (!artist.isEmpty())      { tr.artist = artist.toStdString(); changed = true; }
+        if (!albumArtist.isEmpty()) { tr.albumArtist = albumArtist.toStdString(); changed = true; }
+        if (!album.isEmpty())       { tr.album = album.toStdString(); changed = true; }
+        if (!composer.isEmpty())    { tr.composer = composer.toStdString(); changed = true; }
+        if (!genre.isEmpty())       { tr.genre = genre.toStdString(); changed = true; }
+        if (year > 0)               { tr.year = year; changed = true; }
+        if (disc > 0)               { tr.discNumber = disc; changed = true; }
+        if (!changed) continue;
+        std::string err;
+        if (!MetadataReader::writeTags(tr, "", false, &err)) {
+            ++failures;
+            lastErr = QString::fromStdString(err);
+            continue;
+        }
+        outUpdated.push_back(std::move(tr));
+    }
+    if (failures > 0) {
+        QMessageBox::warning(parent, "Batch Tag Warning",
+            QString("Failed to update %1 file(s). Last error: %2").arg(failures).arg(lastErr));
+    }
+    return !outUpdated.empty();
+}
+
 } // namespace harmonious::ui

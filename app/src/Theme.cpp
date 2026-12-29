@@ -4,6 +4,7 @@
 #include <QDir>
 #include <QFileInfo>
 #include <QFontDatabase>
+#include <QHash>
 
 #include <cmath>
 
@@ -137,19 +138,29 @@ QString uiFontFamily() { return g_uiFamily; }
 QString monoFontFamily() { return g_monoFamily; }
 
 QFont makeUiFont(int pixelSize, QFont::Weight weight) {
+    static QHash<uint64_t, QFont> cache;
+    const uint64_t key = (static_cast<uint64_t>(pixelSize) << 16) | static_cast<uint64_t>(weight);
+    auto it = cache.find(key);
+    if (it != cache.end() && it.value().family() == g_uiFamily) return it.value();
     QFont f(g_uiFamily);
     f.setPixelSize(pixelSize);
     f.setWeight(weight);
     f.setHintingPreference(QFont::PreferDefaultHinting);
+    cache.insert(key, f);
     return f;
 }
 
 QFont makeMonoFont(int pixelSize, bool bold) {
+    static QHash<uint64_t, QFont> cache;
+    const uint64_t key = (static_cast<uint64_t>(pixelSize) << 1) | (bold ? 1u : 0u);
+    auto it = cache.find(key);
+    if (it != cache.end() && it.value().family() == g_monoFamily) return it.value();
     QFont f(g_monoFamily);
     f.setStyleHint(QFont::Monospace);
     f.setPixelSize(pixelSize);
     f.setWeight(bold ? QFont::DemiBold : QFont::Normal);
     f.setFeature(QFont::Tag("tnum"), 1);
+    cache.insert(key, f);
     return f;
 }
 

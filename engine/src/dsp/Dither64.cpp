@@ -37,14 +37,15 @@ void Dither64::seed(uint64_t s) {
 }
 
 void Dither64::configure(const DitherConfig& config, SampleFormat outputFormat,
-                         uint32_t sampleRate, uint32_t channels) {
+                         uint32_t sampleRate, uint32_t channels, uint32_t significantBits) {
     requestedMode_ = config.mode;
     outputFormat_ = outputFormat;
     channels_ = channels > 0 ? channels : 2;
 
-    const uint32_t outBits = sampleFormatBitDepth(outputFormat);
+    const uint32_t fmtBits = sampleFormatBitDepth(outputFormat);
+    const uint32_t outBits = (significantBits > 0 && significantBits <= fmtBits) ? significantBits : fmtBits;
     if (config.targetBits == 16 || config.targetBits == 24) {
-        effectiveBits_ = config.targetBits;
+        effectiveBits_ = (outBits > 0 && outBits < config.targetBits) ? outBits : config.targetBits;
     } else if (outBits == 16 || outBits == 24 || outBits == 32) {
         effectiveBits_ = outBits;
     } else {
@@ -213,11 +214,13 @@ void Dither64::processAndPack(const double* src, void* dst, size_t frames, bool 
             }
             case SampleFormat::S24LE: {
                 int32_t s = (effectiveBits_ == 24) ? static_cast<int32_t>(q) : packing::packS24(dq);
-                static_cast<int32_t*>(dst)[idx] = s;
+                static_cast<uint32_t*>(dst)[idx] = static_cast<uint32_t>(s) & 0x00FFFFFFu;
                 break;
             }
             case SampleFormat::S32LE: {
-                int32_t s = (effectiveBits_ == 32) ? static_cast<int32_t>(q) : packing::packS32(dq);
+                int32_t s = (effectiveBits_ == 32)
+                    ? static_cast<int32_t>(q)
+                    : (effectiveBits_ == 24 ? (static_cast<int32_t>(q) << 8) : packing::packS32(dq));
                 static_cast<int32_t*>(dst)[idx] = s;
                 break;
             }

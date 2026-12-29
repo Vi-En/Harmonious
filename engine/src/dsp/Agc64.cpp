@@ -15,6 +15,8 @@ void Agc64::configure(const AgcConfig& config, uint32_t sampleRate) {
     const double sr = sampleRate > 0 ? static_cast<double>(sampleRate) : 48000.0;
     attackCoeff_ = std::exp(-1.0 / (std::max(0.005, config.attackMs * 0.001) * sr));
     releaseCoeff_ = std::exp(-1.0 / (std::max(0.020, config.releaseMs * 0.001) * sr));
+    envAttackAlpha_ = 1.0 - std::exp(-1.0 / (0.002 * sr));
+    envReleaseAlpha_ = 1.0 - std::exp(-1.0 / (0.020 * sr));
 }
 
 void Agc64::reset() {
@@ -34,7 +36,8 @@ void Agc64::process(double* interleaved, size_t frames, uint32_t channels) {
         for (uint32_t c = 0; c < channels; ++c) sq += f[c] * f[c];
         sq /= static_cast<double>(channels);
 
-        const double envAlpha = (sq > rmsEnvSq_) ? 0.01 : 0.001;
+        // Scale RMS envelope alphas accurately by sample rate (~2 ms attack, ~20 ms release).
+        const double envAlpha = (sq > rmsEnvSq_) ? envAttackAlpha_ : envReleaseAlpha_;
         rmsEnvSq_ = (1.0 - envAlpha) * rmsEnvSq_ + envAlpha * sq;
         const double rmsDb = 10.0 * std::log10(std::max(rmsEnvSq_, 1e-12));
 

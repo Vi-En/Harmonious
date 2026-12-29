@@ -145,7 +145,13 @@ bool LibraryDatabase::migrateIfNeeded() {
         sqlite3_finalize(st);
     }
     if (!tableExists) return true;
-    if (hasColumn("tracks", "segment_key")) return true;
+    if (hasColumn("tracks", "segment_key")) {
+        // Incremental column migrations for existing v3 databases
+        if (!hasColumn("track_analysis", "first_beat_sec")) {
+            exec("ALTER TABLE track_analysis ADD COLUMN first_beat_sec REAL DEFAULT 0;");
+        }
+        return true;
+    }
 
     // Migrate Phase 1 tracks -> Phase 2 schema preserving all rows
     exec("PRAGMA foreign_keys=OFF;");
@@ -245,7 +251,17 @@ bool LibraryDatabase::initSchema(std::string* error) {
         "  segment_key TEXT PRIMARY KEY,"
         "  bpm REAL DEFAULT 0,"
         "  musical_key INTEGER DEFAULT -1,"
-        "  confidence REAL DEFAULT 0"
+        "  confidence REAL DEFAULT 0,"
+        "  first_beat_sec REAL DEFAULT 0"
+        ");"
+        "CREATE TABLE IF NOT EXISTS queue_state ("
+        "  position INTEGER PRIMARY KEY,"
+        "  segment_key TEXT NOT NULL"
+        ");"
+        "CREATE TABLE IF NOT EXISTS queue_meta ("
+        "  id INTEGER PRIMARY KEY CHECK (id = 1),"
+        "  current_index INTEGER DEFAULT -1,"
+        "  position_sec REAL DEFAULT 0"
         ");"
         "CREATE TABLE IF NOT EXISTS remix_presets ("
         "  id INTEGER PRIMARY KEY AUTOINCREMENT,"
@@ -1104,6 +1120,37 @@ bool LibraryDatabase::removeFromPlaylist(int64_t playlistId, int position) {
     return ok;
 }
 
+bool LibraryDatabase::replacePlaylistItems(int64_t playlistId, const std::vector<int64_t>& trackIds) {
+    if (!db_) return false;
+    exec("BEGIN TRANSACTION;");
+    sqlite3_stmt* del = nullptr;
+    if (sqlite3_prepare_v2(db_, "DELETE FROM playlist_items WHERE playlist_id=?;", -1, &del, nullptr) != SQLITE_OK) {
+        exec("ROLLBACK;");
+        return false;
+    }
+    sqlite3_bind_int64(del, 1, playlistId);
+    const bool delOk = (sqlite3_step(del) == SQLITE_DONE);
+    sqlite3_finalize(del);
+    if (!delOk) { exec("ROLLBACK;"); return false; }
+
+    sqlite3_stmt* ins = nullptr;
+    if (sqlite3_prepare_v2(db_, "INSERT INTO playlist_items(playlist_id, position, track_id) VALUES(?,?,?);", -1, &ins, nullptr) != SQLITE_OK) {
+        exec("ROLLBACK;");
+        return false;
+    }
+    bool ok = true;
+    for (int i = 0; i < static_cast<int>(trackIds.size()); ++i) {
+        sqlite3_reset(ins);
+        sqlite3_bind_int64(ins, 1, playlistId);
+        sqlite3_bind_int(ins, 2, i);
+        sqlite3_bind_int64(ins, 3, trackIds[i]);
+        if (sqlite3_step(ins) != SQLITE_DONE) { ok = false; break; }
+    }
+    sqlite3_finalize(ins);
+    exec(ok ? "COMMIT;" : "ROLLBACK;");
+    return ok;
+}
+
 std::vector<TrackRecord> LibraryDatabase::playlistTracks(int64_t playlistId) const {
     std::vector<TrackRecord> out;
     if (!db_) return out;
@@ -1293,15 +1340,16 @@ bool LibraryDatabase::deleteTracksByPath(const std::string& path) {
 bool LibraryDatabase::saveTrackAnalysis(const TrackAnalysisRecord& rec) {
     if (!db_ || rec.segmentKey.empty()) return false;
     const char* sql =
-        "INSERT INTO track_analysis (segment_key, bpm, musical_key, confidence) VALUES (?,?,?,?) "
+        "INSERT INTO track_analysis (segment_key, bpm, musical_key, confidence, first_beat_sec) VALUES (?,?,?,?,?) "
         "ON CONFLICT(segment_key) DO UPDATE SET "
-        "bpm=excluded.bpm, musical_key=excluded.musical_key, confidence=excluded.confidence;";
+        "bpm=excluded.bpm, musical_key=excluded.musical_key, confidence=excluded.confidence, first_beat_sec=excluded.first_beat_sec;";
     sqlite3_stmt* st = nullptr;
     if (sqlite3_prepare_v2(db_, sql, -1, &st, nullptr) != SQLITE_OK) return false;
     sqlite3_bind_text(st, 1, rec.segmentKey.c_str(), -1, SQLITE_TRANSIENT);
     sqlite3_bind_double(st, 2, rec.bpm);
     sqlite3_bind_int(st, 3, rec.musicalKey);
     sqlite3_bind_double(st, 4, rec.confidence);
+    sqlite3_bind_double(st, 5, rec.firstBeatSec);
     const bool ok = (sqlite3_step(st) == SQLITE_DONE);
     sqlite3_finalize(st);
     return ok;
@@ -1310,7 +1358,7 @@ bool LibraryDatabase::saveTrackAnalysis(const TrackAnalysisRecord& rec) {
 bool LibraryDatabase::loadTrackAnalysis(const std::string& segmentKey, TrackAnalysisRecord& out) const {
     if (!db_ || segmentKey.empty()) return false;
     sqlite3_stmt* st = nullptr;
-    if (sqlite3_prepare_v2(db_, "SELECT segment_key, bpm, musical_key, confidence FROM track_analysis WHERE segment_key=?;",
+    if (sqlite3_prepare_v2(db_, "SELECT segment_key, bpm, musical_key, confidence, first_beat_sec FROM track_analysis WHERE segment_key=?;",
                            -1, &st, nullptr) != SQLITE_OK) return false;
     sqlite3_bind_text(st, 1, segmentKey.c_str(), -1, SQLITE_TRANSIENT);
     bool found = false;
@@ -1319,10 +1367,70 @@ bool LibraryDatabase::loadTrackAnalysis(const std::string& segmentKey, TrackAnal
         out.bpm = sqlite3_column_double(st, 1);
         out.musicalKey = sqlite3_column_int(st, 2);
         out.confidence = sqlite3_column_double(st, 3);
+        out.firstBeatSec = sqlite3_column_double(st, 4);
         found = true;
     }
     sqlite3_finalize(st);
     return found;
+}
+
+bool LibraryDatabase::saveQueueState(const std::vector<std::string>& segmentKeys, int currentIndex, double positionSec) {
+    if (!db_) return false;
+    exec("BEGIN TRANSACTION;");
+    if (!exec("DELETE FROM queue_state;")) { exec("ROLLBACK;"); return false; }
+    sqlite3_stmt* st = nullptr;
+    if (sqlite3_prepare_v2(db_, "INSERT INTO queue_state (position, segment_key) VALUES (?,?);", -1, &st, nullptr) != SQLITE_OK) {
+        exec("ROLLBACK;");
+        return false;
+    }
+    bool ok = true;
+    for (size_t i = 0; i < segmentKeys.size(); ++i) {
+        sqlite3_reset(st);
+        sqlite3_bind_int(st, 1, static_cast<int>(i));
+        sqlite3_bind_text(st, 2, segmentKeys[i].c_str(), -1, SQLITE_TRANSIENT);
+        if (sqlite3_step(st) != SQLITE_DONE) { ok = false; break; }
+    }
+    sqlite3_finalize(st);
+    if (ok) {
+        sqlite3_stmt* mst = nullptr;
+        if (sqlite3_prepare_v2(db_,
+                "INSERT INTO queue_meta (id, current_index, position_sec) VALUES (1, ?, ?) "
+                "ON CONFLICT(id) DO UPDATE SET current_index=excluded.current_index, position_sec=excluded.position_sec;",
+                -1, &mst, nullptr) == SQLITE_OK) {
+            sqlite3_bind_int(mst, 1, currentIndex);
+            sqlite3_bind_double(mst, 2, std::max(0.0, positionSec));
+            ok = (sqlite3_step(mst) == SQLITE_DONE);
+            sqlite3_finalize(mst);
+        } else {
+            ok = false;
+        }
+    }
+    exec(ok ? "COMMIT;" : "ROLLBACK;");
+    return ok;
+}
+
+bool LibraryDatabase::loadQueueState(std::vector<std::string>& segmentKeys, int& currentIndex, double& positionSec) const {
+    segmentKeys.clear();
+    currentIndex = -1;
+    positionSec = 0.0;
+    if (!db_) return false;
+    sqlite3_stmt* st = nullptr;
+    if (sqlite3_prepare_v2(db_, "SELECT segment_key FROM queue_state ORDER BY position ASC;", -1, &st, nullptr) != SQLITE_OK) {
+        return false;
+    }
+    while (sqlite3_step(st) == SQLITE_ROW) {
+        segmentKeys.push_back(colText(st, 0));
+    }
+    sqlite3_finalize(st);
+    sqlite3_stmt* mst = nullptr;
+    if (sqlite3_prepare_v2(db_, "SELECT current_index, position_sec FROM queue_meta WHERE id=1;", -1, &mst, nullptr) == SQLITE_OK) {
+        if (sqlite3_step(mst) == SQLITE_ROW) {
+            currentIndex = sqlite3_column_int(mst, 0);
+            positionSec = sqlite3_column_double(mst, 1);
+        }
+        sqlite3_finalize(mst);
+    }
+    return !segmentKeys.empty();
 }
 
 bool LibraryDatabase::saveRemixPreset(const std::string& name, const std::string& json) {

@@ -8,15 +8,21 @@
 #include "TrackTableModel.h"
 
 #include <QDir>
+#include <QDragEnterEvent>
+#include <QDragMoveEvent>
+#include <QDropEvent>
 #include <QFileDialog>
+#include <QFileInfo>
 #include <QFrame>
 #include <QHBoxLayout>
 #include <QHeaderView>
 #include <QInputDialog>
 #include <QKeyEvent>
 #include <QMenu>
+#include <QMimeData>
 #include <QPointer>
 #include <QPushButton>
+#include <QSet>
 #include <QSplitter>
 #include <QVBoxLayout>
 
@@ -49,6 +55,8 @@ QTableView* LibraryWidget::makeTrackView(TrackTableModel** outModel) {
     v->verticalHeader()->setDefaultSectionSize(36);
     v->setContextMenuPolicy(Qt::CustomContextMenu);
     v->setIconSize(QSize(14, 14));
+    v->setDragEnabled(true);
+    v->setDragDropMode(QAbstractItemView::DragOnly);
     v->installEventFilter(this);
 
     auto* hdr = v->horizontalHeader();
@@ -143,11 +151,24 @@ LibraryWidget::LibraryWidget(LibraryDatabase* db, QWidget* parent)
 
     stack_ = new AnimatedStackWidget();
 
-    // 0: All Tracks (+ calm empty state)
+    // 0: All Tracks (+ quick format filter + calm empty state)
     allTracksPage_ = new QWidget();
     auto* atLay = new QVBoxLayout(allTracksPage_);
     atLay->setContentsMargins(0, 0, 0, 0);
-    atLay->setSpacing(0);
+    atLay->setSpacing(8);
+
+    auto* filterRow = new QHBoxLayout();
+    filterRow->setContentsMargins(0, 0, 0, 0);
+    quickFilter_ = new SegmentedSwitchWidget({"All", "Lossless", "Hi-Res", "DSD", "Favorites"});
+    quickFilter_->setCompact(true);
+    connect(quickFilter_, &SegmentedSwitchWidget::currentIndexChanged, this, [this](int idx) {
+        quickFilterMode_ = idx;
+        refreshTracksView();
+    });
+    filterRow->addWidget(quickFilter_);
+    filterRow->addStretch();
+    atLay->addLayout(filterRow);
+
     allView_ = makeTrackView(&allModel_);
     connect(allView_, &QTableView::doubleClicked, this, [this](const QModelIndex& idx) {
         if (idx.isValid()) emit playTracksRequested(allModel_->tracks(), idx.row());
@@ -400,12 +421,22 @@ LibraryWidget::LibraryWidget(LibraryDatabase* db, QWidget* parent)
         auto* split = makeSplit(Qt::Horizontal);
         playlistsList_ = new QListWidget();
         playlistsList_->setFixedWidth(230);
+        playlistsList_->setAcceptDrops(true);
+        playlistsList_->viewport()->setAcceptDrops(true);
+        playlistsList_->setDropIndicatorShown(true);
+        playlistsList_->installEventFilter(this);
+        playlistsList_->viewport()->installEventFilter(this);
         SmoothScrollFilter::attach(playlistsList_);
         connect(playlistsList_, &QListWidget::currentRowChanged, this, [this](int row) {
             if (!db_ || row < 0 || row >= static_cast<int>(playlistInfos_.size())) return;
             playlistModel_->setTracks(db_->playlistTracks(playlistInfos_[row].id));
         });
         playlistTracksView_ = makeTrackView(&playlistModel_);
+        playlistTracksView_->setAcceptDrops(true);
+        playlistTracksView_->viewport()->setAcceptDrops(true);
+        playlistTracksView_->setDragDropMode(QAbstractItemView::DragDrop);
+        playlistTracksView_->setDropIndicatorShown(true);
+        playlistTracksView_->viewport()->installEventFilter(this);
         connect(playlistTracksView_, &QTableView::doubleClicked, this, [this](const QModelIndex& idx) {
             if (idx.isValid()) emit playTracksRequested(playlistModel_->tracks(), idx.row());
         });
@@ -442,6 +473,98 @@ bool LibraryWidget::eventFilter(QObject* watched, QEvent* event) {
             if (auto* tv = qobject_cast<QTableView*>(watched)) {
                 if (auto* m = qobject_cast<TrackTableModel*>(tv->model())) {
                     triggerDeleteSelected(tv, m);
+                    return true;
+                }
+            }
+        }
+    }
+    // Accept dropped tracks onto playlist sidebar rows
+    if (db_ && playlistsList_ && (watched == playlistsList_ || watched == playlistsList_->viewport())) {
+        if (event->type() == QEvent::DragEnter || event->type() == QEvent::DragMove) {
+            auto* de = static_cast<QDropEvent*>(event);
+            if (de->mimeData()->hasFormat("application/x-harmonious-track-keys")
+                || de->mimeData()->hasFormat("application/x-harmonious-track-key")) {
+                de->acceptProposedAction();
+                return true;
+            }
+        } else if (event->type() == QEvent::Drop) {
+            auto* de = static_cast<QDropEvent*>(event);
+            QListWidgetItem* item = playlistsList_->itemAt(de->position().toPoint());
+            const int plRow = item ? playlistsList_->row(item) : playlistsList_->currentRow();
+            if (plRow >= 0 && plRow < static_cast<int>(playlistInfos_.size())) {
+                QStringList keys;
+                if (de->mimeData()->hasFormat("application/x-harmonious-track-keys")) {
+                    keys = QString::fromUtf8(de->mimeData()->data("application/x-harmonious-track-keys"))
+                               .split(QLatin1Char('\n'), Qt::SkipEmptyParts);
+                } else if (de->mimeData()->hasFormat("application/x-harmonious-track-key")) {
+                    const QString k = QString::fromUtf8(de->mimeData()->data("application/x-harmonious-track-key")).trimmed();
+                    if (!k.isEmpty()) keys << k;
+                }
+                const int64_t plId = playlistInfos_[plRow].id;
+                int added = 0;
+                for (const QString& k : keys) {
+                    TrackRecord rec;
+                    if (db_->trackBySegmentKey(k.toStdString(), rec) && rec.id > 0) {
+                        if (db_->addToPlaylist(plId, rec.id)) ++added;
+                    }
+                }
+                if (added > 0) {
+                    de->acceptProposedAction();
+                    const int keepRow = playlistsList_->currentRow();
+                    refreshPlaylistsView();
+                    if (keepRow >= 0 && keepRow < playlistsList_->count()) {
+                        playlistsList_->setCurrentRow(keepRow);
+                    }
+                    return true;
+                }
+            }
+        }
+    }
+    // Internal drag-and-drop reorder inside the active playlist track table
+    if (db_ && playlistTracksView_ && (watched == playlistTracksView_ || watched == playlistTracksView_->viewport())) {
+        if (event->type() == QEvent::DragEnter || event->type() == QEvent::DragMove) {
+            auto* de = static_cast<QDropEvent*>(event);
+            if (de->source() == playlistTracksView_
+                && (de->mimeData()->hasFormat("application/x-harmonious-track-keys")
+                    || de->mimeData()->hasFormat("application/x-harmonious-track-key"))) {
+                de->acceptProposedAction();
+                return true;
+            }
+        } else if (event->type() == QEvent::Drop) {
+            auto* de = static_cast<QDropEvent*>(event);
+            const int plRow = playlistsList_ ? playlistsList_->currentRow() : -1;
+            if (de->source() == playlistTracksView_ && plRow >= 0 && plRow < static_cast<int>(playlistInfos_.size())) {
+                const QModelIndex dropIdx = playlistTracksView_->indexAt(de->position().toPoint());
+                auto items = playlistModel_->tracks();
+                int targetRow = dropIdx.isValid() ? dropIdx.row() : static_cast<int>(items.size());
+                QList<int> srcRows;
+                for (const QModelIndex& s : playlistTracksView_->selectionModel()->selectedRows()) {
+                    srcRows.push_back(s.row());
+                }
+                std::sort(srcRows.begin(), srcRows.end());
+                if (!srcRows.empty()) {
+                    std::vector<TrackRecord> moving;
+                    QSet<int> moveSet;
+                    for (int r : srcRows) {
+                        if (r >= 0 && r < static_cast<int>(items.size())) {
+                            moving.push_back(items[r]);
+                            moveSet.insert(r);
+                            if (r < targetRow) --targetRow;
+                        }
+                    }
+                    std::vector<TrackRecord> reordered;
+                    reordered.reserve(items.size());
+                    for (int i = 0; i < static_cast<int>(items.size()); ++i) {
+                        if (!moveSet.contains(i)) reordered.push_back(std::move(items[i]));
+                    }
+                    targetRow = std::clamp(targetRow, 0, static_cast<int>(reordered.size()));
+                    reordered.insert(reordered.begin() + targetRow, moving.begin(), moving.end());
+                    std::vector<int64_t> ids;
+                    ids.reserve(reordered.size());
+                    for (const auto& t : reordered) if (t.id > 0) ids.push_back(t.id);
+                    db_->replacePlaylistItems(playlistInfos_[plRow].id, ids);
+                    playlistModel_->setTracks(std::move(reordered));
+                    de->acceptProposedAction();
                     return true;
                 }
             }
@@ -547,7 +670,16 @@ void LibraryWidget::attachTrackContextMenu(QTableView* view, TrackTableModel* mo
         QAction* queueAct = menu.addAction("Add to Queue");
         menu.addSeparator();
         QAction* favAct = menu.addAction(tr.favorite ? "Remove from Favorites" : "Add to Favorites");
+        std::vector<TrackRecord> selectedTracks;
+        if (view->selectionModel()) {
+            for (const QModelIndex& si : view->selectionModel()->selectedRows()) {
+                if (const auto* st = model->trackAt(si.row())) selectedTracks.push_back(*st);
+            }
+        }
         QAction* editAct = menu.addAction("Edit Tags && Lyrics");
+        QAction* batchEditAct = selectedTracks.size() > 1
+            ? menu.addAction(QString("Edit Tags (Batch — %1 Tracks)...").arg(selectedTracks.size()))
+            : nullptr;
         QAction* scanAct = menu.addAction("Analyze Loudness && DR");
         QMenu* fetchMenu = menu.addMenu("Fetch Online");
         QAction* fLyrAct = fetchMenu->addAction("Lyrics (LRCLIB)");
@@ -561,6 +693,9 @@ void LibraryWidget::attachTrackContextMenu(QTableView* view, TrackTableModel* mo
                 plActs.push_back({plMenu->addAction(QString::fromStdString(p.name)), p.id});
             }
         }
+        QAction* rmPlAct = (view == playlistTracksView_)
+            ? menu.addAction("Remove from Playlist")
+            : nullptr;
         menu.addSeparator();
         QAction* delAct = menu.addAction("Delete Track(s)...");
 
@@ -568,19 +703,44 @@ void LibraryWidget::attachTrackContextMenu(QTableView* view, TrackTableModel* mo
         if (!chosen) return;
         if (chosen == playAct) emit playTracksRequested(model->tracks(), idx.row());
         else if (chosen == nextAct) emit playNextRequested(tr);
-        else if (chosen == queueAct) emit enqueueTracksRequested({tr});
+        else if (chosen == queueAct) emit enqueueTracksRequested(selectedTracks.empty() ? std::vector<TrackRecord>{tr} : selectedTracks);
         else if (chosen == favAct && db_ && tr.id > 0) {
             db_->setFavorite(tr.id, !tr.favorite);
             model->setFavoriteAt(idx.row(), !tr.favorite);
         } else if (chosen == editAct) emit editTagsRequested(tr);
+        else if (batchEditAct && chosen == batchEditAct) emit editTagsBatchRequested(selectedTracks);
         else if (chosen == scanAct) emit scanTrackLoudnessRequested(tr);
         else if (chosen == fLyrAct) emit fetchLyricsRequested(tr);
         else if (chosen == fArtAct) emit fetchArtworkRequested(tr);
         else if (chosen == fMetaAct) emit fetchMetadataRequested(tr);
-        else if (chosen == delAct) triggerDeleteSelected(view, model);
+        else if (rmPlAct && chosen == rmPlAct && db_) {
+            const int plRow = playlistsList_ ? playlistsList_->currentRow() : -1;
+            if (plRow >= 0 && plRow < static_cast<int>(playlistInfos_.size())) {
+                QSet<int> rmRows;
+                for (const QModelIndex& si : view->selectionModel()->selectedRows()) rmRows.insert(si.row());
+                std::vector<TrackRecord> kept;
+                std::vector<int64_t> ids;
+                const auto& cur = model->tracks();
+                for (int i = 0; i < static_cast<int>(cur.size()); ++i) {
+                    if (!rmRows.contains(i)) {
+                        kept.push_back(cur[i]);
+                        if (cur[i].id > 0) ids.push_back(cur[i].id);
+                    }
+                }
+                db_->replacePlaylistItems(playlistInfos_[plRow].id, ids);
+                model->setTracks(std::move(kept));
+                const int keepPl = playlistsList_->currentRow();
+                refreshPlaylistsView();
+                if (keepPl >= 0 && keepPl < playlistsList_->count()) playlistsList_->setCurrentRow(keepPl);
+            }
+        } else if (chosen == delAct) triggerDeleteSelected(view, model);
         else if (db_) {
             for (const auto& [act, plId] : plActs) {
-                if (chosen == act && tr.id > 0) { db_->addToPlaylist(plId, tr.id); break; }
+                if (chosen == act) {
+                    const auto list = selectedTracks.empty() ? std::vector<TrackRecord>{tr} : selectedTracks;
+                    for (const auto& s : list) if (s.id > 0) db_->addToPlaylist(plId, s.id);
+                    break;
+                }
             }
         }
     });
@@ -590,7 +750,24 @@ void LibraryWidget::refreshTracksView() {
     if (!db_) return;
     const QString q = searchEdit_->text().trimmed();
     auto rows = db_->searchTracks(q.toStdString());
-    const bool showEmpty = rows.empty() && q.isEmpty();
+    if (quickFilterMode_ != 0) {
+        std::vector<TrackRecord> filtered;
+        filtered.reserve(rows.size());
+        for (auto& r : rows) {
+            const std::string c = r.codec;
+            const bool isDsd = (c.rfind("dsd", 0) == 0);
+            const bool isLossless = isDsd || c == "flac" || c == "alac" || c == "wav" || c == "aiff"
+                                    || c == "wv" || c == "wavpack" || c == "ape" || c == "pcm";
+            bool keep = false;
+            if (quickFilterMode_ == 1) keep = isLossless;
+            else if (quickFilterMode_ == 2) keep = r.isHiRes();
+            else if (quickFilterMode_ == 3) keep = isDsd;
+            else if (quickFilterMode_ == 4) keep = r.favorite;
+            if (keep) filtered.push_back(std::move(r));
+        }
+        rows = std::move(filtered);
+    }
+    const bool showEmpty = rows.empty() && q.isEmpty() && quickFilterMode_ == 0;
     allModel_->setTracks(std::move(rows));
     const int sortCol = allView_->horizontalHeader()->sortIndicatorSection();
     if (sortCol >= 0) {
@@ -598,11 +775,14 @@ void LibraryWidget::refreshTracksView() {
     }
 
     allView_->setVisible(!showEmpty);
+    if (quickFilter_) quickFilter_->setVisible(!showEmpty);
     emptyState_->setVisible(showEmpty);
 
     const auto cs = db_->collectionStats();
     if (cs.totalTracks == 0) {
         countLabel_->setText(QString("0 tracks"));
+    } else if (quickFilterMode_ != 0 || !q.isEmpty()) {
+        countLabel_->setText(QString("%1 / %2 tracks").arg(allModel_->rowCount()).arg(cs.totalTracks));
     } else {
         const double hrs = cs.totalDurationSec / 3600.0;
         countLabel_->setText(QString("%1 tracks · %2 hrs").arg(cs.totalTracks).arg(hrs, 0, 'f', 1));
@@ -639,16 +819,19 @@ void LibraryWidget::loadAlbumThumbsAsync() {
     }
     if (jobs.empty()) return;
 
+    const double dpr = devicePixelRatioF();
     QPointer<LibraryWidget> self(this);
     auto alive = alive_;
-    std::thread([self, alive, gen, jobs = std::move(jobs)]() {
+    std::thread([self, alive, gen, dpr, jobs = std::move(jobs)]() {
         for (const auto& j : jobs) {
             if (!alive->load()) return;
             const auto art = MetadataReader::extractArtwork(j.path.toStdString());
             if (art.empty() || !alive->load()) continue;
             QImage img;
             if (!img.loadFromData(art.bytes.data(), static_cast<int>(art.bytes.size()))) continue;
-            QImage scaled = img.scaled(124, 124, Qt::KeepAspectRatioByExpanding, Qt::SmoothTransformation);
+            const int px = std::max(124, static_cast<int>(std::ceil(124.0 * dpr)));
+            QImage scaled = img.scaled(px, px, Qt::KeepAspectRatioByExpanding, Qt::SmoothTransformation);
+            scaled.setDevicePixelRatio(dpr);
             QMetaObject::invokeMethod(qApp, [self, alive, gen, j, scaled]() {
                 if (!alive->load() || !self || gen != self->albumArtGen_.load()) return;
                 const QPixmap pm = QPixmap::fromImage(scaled);

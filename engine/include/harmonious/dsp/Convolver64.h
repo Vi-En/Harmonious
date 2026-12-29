@@ -2,10 +2,14 @@
 
 #include "harmonious/dsp/DspConfig.h"
 
+#include <atomic>
 #include <complex>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace harmonious {
@@ -21,7 +25,10 @@ struct ConvolverInfo {
 };
 
 // 64-bit Uniformly Partitioned Overlap-Save (UPOLS) FIR Convolver using FFTW3.
-// Supports 1-channel (mono), 2-channel (stereo L/R), and 4-channel (true-stereo LL, LR, RL, RR) IRs.
+// - Contiguous flat complex slabs (zero nested vector heap fragmentation)
+// - Full-IR spectral peak normalization (handles linear-phase symmetric FIRs accurately)
+// - Asynchronous background IR loading with atomic immutable shared_ptr swap
+// - Click-free wet/dry mix smoothing
 class Convolver64 {
 public:
     static constexpr size_t kBlockSize = 1024;
@@ -36,35 +43,54 @@ public:
     Convolver64& operator=(const Convolver64&) = delete;
 
     void configure(const ConvolverConfig& config, uint32_t sampleRate);
-    // Load directly from in-memory interleaved IR samples (for tests or procedural IRs).
+    // Load directly from in-memory interleaved IR samples (synchronous; used for tests/procedural IRs).
     bool loadIrSamples(const double* interleaved, size_t frames, uint32_t irChannels,
                        uint32_t irSampleRate, uint32_t targetSampleRate,
                        bool normalize, const std::string& label = "memory");
     void clearIr();
     void reset();
 
-    bool isActive() const { return enabled_ && info_.loaded && numPartitions_ > 0; }
-    const ConvolverInfo& info() const { return info_; }
+    bool isActive() const {
+        auto ir = activeIr_.load(std::memory_order_acquire);
+        return enabled_ && ir && ir->info.loaded && ir->numPartitions > 0;
+    }
+    ConvolverInfo info() const {
+        std::lock_guard<std::mutex> lock(infoMutex_);
+        return info_;
+    }
 
     // Processes interleaved audio in-place (zero allocations in steady-state).
     void process(double* interleaved, size_t frames, uint32_t channels);
 
 private:
+    struct CompiledIr {
+        ConvolverInfo info;
+        size_t numPartitions = 0;
+        uint32_t irChannels = 0; // 1, 2, or 4
+        // Flat contiguous slab: [(filterIdx * numPartitions + partitionIdx) * kFreqBins + bin]
+        std::vector<std::complex<double>> irSlab;
+    };
+
     void initPlans();
     void destroyPlans();
-    bool buildPartitionsFromPlanar(const std::vector<std::vector<double>>& irCh,
-                                   uint32_t irChannels,
-                                   uint32_t targetSampleRate,
-                                   bool normalize);
-    void processBlock();
+    std::shared_ptr<CompiledIr> buildIrFromPlanar(const std::vector<std::vector<double>>& irCh,
+                                                  uint32_t irChannels,
+                                                  uint32_t targetSampleRate,
+                                                  bool normalize);
+    void installCompiledIr(std::shared_ptr<CompiledIr> ir);
+    void processBlock(const CompiledIr& ir);
 
     ConvolverConfig config_{};
+    mutable std::mutex infoMutex_;
     ConvolverInfo info_{};
+    bool inMemoryIr_ = false;
     bool enabled_ = false;
     uint32_t sampleRate_ = 48000;
-    double wet_ = 1.0;
-    double dry_ = 0.0;
+    double targetWet_ = 1.0;
+    double currentWet_ = 1.0;
+    double mixSlewCoeff_ = 0.0;
     double preampLinear_ = 1.0;
+    double targetPreampLinear_ = 1.0;
 
     // FFTW plans & scratch buffers (64-bit)
     void* fwdPlan_ = nullptr;
@@ -72,21 +98,19 @@ private:
     double* fftTime_ = nullptr;
     void* fftFreq_ = nullptr;
 
-    size_t numPartitions_ = 0;
-    uint32_t irChannels_ = 0; // 1, 2, or 4
-
-    // Partitioned IR spectra: [filterIdx][partition][bin]
-    // 1ch: filter 0 -> both L/R
-    // 2ch: filter 0 -> L->L, filter 1 -> R->R
-    // 4ch: 0 -> L->L, 1 -> L->R, 2 -> R->L, 3 -> R->R
-    std::vector<std::vector<std::vector<std::complex<double>>>> irPart_;
+    std::atomic<std::shared_ptr<const CompiledIr>> activeIr_;
+    std::mutex loadMutex_;
+    std::atomic<uint64_t> loadGen_{0};
+    std::atomic<bool> shuttingDown_{false};
+    std::thread loaderThread_;
 
     // Input overlap-save buffers (size kFftSize per channel)
     std::vector<double> inBufL_;
     std::vector<double> inBufR_;
-    // FDL (frequency delay line) per input channel: [partition][bin]
-    std::vector<std::vector<std::complex<double>>> fdlL_;
-    std::vector<std::vector<std::complex<double>>> fdlR_;
+    // Flat contiguous FDL slabs: [partition * kFreqBins + bin]
+    std::vector<std::complex<double>> fdlL_;
+    std::vector<std::complex<double>> fdlR_;
+    size_t fdlPartitions_ = 0;
     size_t fdlPos_ = 0;
 
     // Frequency accumulator & time-domain block queue

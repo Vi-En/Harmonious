@@ -21,8 +21,10 @@ public:
     bool isGraphicMode() const { return graphicMode_; }
     size_t activeBandCount() const;
     double compositeMagnitudeDb(double freqHz, double sampleRate) const;
+    double compositeMagnitudeDbForChannel(double freqHz, double sampleRate, int channel) const;
     double compositePhaseRad(double freqHz, double sampleRate) const;
     double bandMagnitudeDb(size_t index, double freqHz, double sampleRate) const;
+    bool hasDistinctChannelBands() const;
 
 private:
     bool enabled_ = false;

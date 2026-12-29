@@ -8,6 +8,7 @@
 
 class QNetworkAccessManager;
 class QNetworkReply;
+class QTimer;
 
 namespace harmonious::ui {
 
@@ -43,6 +44,7 @@ public:
 
     void fetchManifest(const QString& repoSlug);
     void installFromRemote(const QString& id);
+    void cancelInstall(const QString& id);
     bool installFromTarball(const QString& id,
                             const QString& tarPath,
                             const QString& expectedSha256 = {},
@@ -59,6 +61,8 @@ signals:
 private:
     QNetworkAccessManager* nam_ = nullptr;
     QNetworkReply* activeDownload_ = nullptr;
+    QString activeDownloadId_;
+    QTimer* inactivityTimer_ = nullptr;
     std::vector<ModuleDescriptor> catalog_;
 };
 

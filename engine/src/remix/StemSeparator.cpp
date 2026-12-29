@@ -804,7 +804,7 @@ bool StemSeparator::runNormalizedOverlapAdd(
         return false;
     }
 
-    // 1. Demucs zero-mean, unit-std normalization computed on mono reference
+    // 1. Demucs zero-mean, unit-std normalization computed on mono reference (float32 low-RAM path)
     double mean = 0.0;
     for (size_t i = 0; i < totalFrames; ++i) {
         mean += 0.5 * (stereoInterleaved[i * 2 + 0] + stereoInterleaved[i * 2 + 1]);
@@ -818,24 +818,27 @@ bool StemSeparator::runNormalizedOverlapAdd(
     }
     const double stdVal = std::sqrt(var / static_cast<double>(totalFrames));
     const double stdSafe = std::max(stdVal, 1e-5);
+    const float meanF = static_cast<float>(mean);
+    const float invStdF = static_cast<float>(1.0 / stdSafe);
 
-    std::vector<double> normStereo(totalFrames * 2);
+    std::vector<float> normStereo(totalFrames * 2);
     for (size_t k = 0; k < totalFrames * 2; ++k) {
-        normStereo[k] = (stereoInterleaved[k] - mean) / stdSafe;
+        normStereo[k] = (static_cast<float>(stereoInterleaved[k]) - meanF) * invStdF;
     }
 
     // 2. Strictly positive Demucs power-triangular window (never zero at chunk edges!)
     const double tPower = std::clamp(opts.transitionPower, 0.5, 4.0);
-    std::vector<double> win(segLen);
-    double maxW = 0.0;
+    std::vector<float> win(segLen);
+    float maxW = 0.0f;
     for (size_t i = 0; i < segLen; ++i) {
         const double d = static_cast<double>(std::min(i + 1, segLen - i));
-        const double w = std::pow(d, tPower);
+        const float w = static_cast<float>(std::pow(d, tPower));
         win[i] = w;
         if (w > maxW) maxW = w;
     }
-    if (maxW > 0.0) {
-        for (double& w : win) w /= maxW;
+    if (maxW > 0.0f) {
+        const float invMaxW = 1.0f / maxW;
+        for (float& w : win) w *= invMaxW;
     }
 
     const double overlap = std::clamp(opts.overlap, 0.10, 0.50);
@@ -862,8 +865,9 @@ bool StemSeparator::runNormalizedOverlapAdd(
         }
     }
 
-    std::vector<std::vector<double>> finalRaw(numStems);
-    for (auto& s : finalRaw) s.assign(totalFrames * 2, 0.0);
+    // Float32 streaming overlap-add accumulators (halves memory footprint vs double)
+    std::vector<std::vector<float>> finalRaw(numStems);
+    for (auto& s : finalRaw) s.assign(totalFrames * 2, 0.0f);
 
     std::vector<float> inPlanar(2 * segLen, 0.0f);
     std::vector<float> outPlanar(numStems * 2 * segLen, 0.0f);
@@ -873,16 +877,9 @@ bool StemSeparator::runNormalizedOverlapAdd(
         const size_t pad = basePad + sh;
         const size_t pLen = totalFrames + 2 * pad;
 
-        std::vector<double> padded(pLen * 2);
-        for (size_t i = 0; i < pLen; ++i) {
-            const size_t srcIdx = reflectIndex(static_cast<int64_t>(i) - static_cast<int64_t>(pad), totalFrames);
-            padded[i * 2 + 0] = normStereo[srcIdx * 2 + 0];
-            padded[i * 2 + 1] = normStereo[srcIdx * 2 + 1];
-        }
-
-        std::vector<std::vector<double>> shiftAcc(numStems);
-        for (auto& s : shiftAcc) s.assign(pLen * 2, 0.0);
-        std::vector<double> weightAcc(pLen, 0.0);
+        std::vector<std::vector<float>> shiftAcc(numStems);
+        for (auto& s : shiftAcc) s.assign(pLen * 2, 0.0f);
+        std::vector<float> weightAcc(pLen, 0.0f);
 
         std::vector<size_t> starts;
         if (pLen <= segLen) {
@@ -901,9 +898,11 @@ bool StemSeparator::runNormalizedOverlapAdd(
             }
             std::fill(inPlanar.begin(), inPlanar.end(), 0.0f);
             const size_t validN = std::min(segLen, pLen - start);
+            // Generate reflected input directly on the fly (eliminates full-track padded copy!)
             for (size_t i = 0; i < validN; ++i) {
-                inPlanar[i] = static_cast<float>(padded[(start + i) * 2 + 0]);
-                inPlanar[segLen + i] = static_cast<float>(padded[(start + i) * 2 + 1]);
+                const size_t srcIdx = reflectIndex(static_cast<int64_t>(start + i) - static_cast<int64_t>(pad), totalFrames);
+                inPlanar[i] = normStereo[srcIdx * 2 + 0];
+                inPlanar[segLen + i] = normStereo[srcIdx * 2 + 1];
             }
 
             if (!chunkFn(inPlanar.data(), segLen, outPlanar.data(), numStems, globalChunkIdx, totalChunksAll)) {
@@ -912,13 +911,13 @@ bool StemSeparator::runNormalizedOverlapAdd(
             ++globalChunkIdx;
 
             for (size_t i = 0; i < validN; ++i) {
-                const double w = win[i];
+                const float w = win[i];
                 weightAcc[start + i] += w;
                 for (size_t s = 0; s < numStems; ++s) {
                     const float* lPtr = outPlanar.data() + (s * 2 + 0) * segLen;
                     const float* rPtr = outPlanar.data() + (s * 2 + 1) * segLen;
-                    shiftAcc[s][(start + i) * 2 + 0] += static_cast<double>(lPtr[i]) * w;
-                    shiftAcc[s][(start + i) * 2 + 1] += static_cast<double>(rPtr[i]) * w;
+                    shiftAcc[s][(start + i) * 2 + 0] += lPtr[i] * w;
+                    shiftAcc[s][(start + i) * 2 + 1] += rPtr[i] * w;
                 }
             }
         }
@@ -926,7 +925,7 @@ bool StemSeparator::runNormalizedOverlapAdd(
         // Crop [pad, pad + totalFrames), normalize by overlap weight, accumulate shift average
         for (size_t i = 0; i < totalFrames; ++i) {
             const size_t pi = pad + i;
-            const double invW = (weightAcc[pi] > 1e-12) ? (1.0 / weightAcc[pi]) : 1.0;
+            const float invW = (weightAcc[pi] > 1e-6f) ? (1.0f / weightAcc[pi]) : 1.0f;
             for (size_t s = 0; s < numStems; ++s) {
                 finalRaw[s][i * 2 + 0] += shiftAcc[s][pi * 2 + 0] * invW;
                 finalRaw[s][i * 2 + 1] += shiftAcc[s][pi * 2 + 1] * invW;
@@ -935,14 +934,15 @@ bool StemSeparator::runNormalizedOverlapAdd(
     }
 
     // 4. Average shifts, rescale by stdSafe + mean/numStems, fold 6-stem -> 4-stem
-    const double invShifts = 1.0 / static_cast<double>(shiftOffsets.size());
-    const double meanShare = mean / static_cast<double>(numStems);
+    const float invShifts = 1.0f / static_cast<float>(shiftOffsets.size());
+    const float meanShare = static_cast<float>(mean / static_cast<double>(numStems));
+    const float stdSafeF = static_cast<float>(stdSafe);
     for (auto& s : outFourStems) s.assign(totalFrames * 2, 0.0);
 
     for (size_t s = 0; s < numStems; ++s) {
         const size_t dstLane = (s < 4) ? s : 2; // Fold guitar(4) & piano(5) into other(2)
         for (size_t k = 0; k < totalFrames * 2; ++k) {
-            outFourStems[dstLane][k] += (finalRaw[s][k] * invShifts) * stdSafe + meanShare;
+            outFourStems[dstLane][k] += static_cast<double>((finalRaw[s][k] * invShifts) * stdSafeF + meanShare);
         }
     }
     return true;
@@ -1023,6 +1023,9 @@ bool StemSeparator::separateTrack(const std::string& trackPath,
         }
         rs.process(stereoSrc.data(), stereoSrc.size() / 2, stereo44);
         rs.flush(stereo44);
+        // Immediately release source-rate buffer to cut peak RAM during separation.
+        stereoSrc.clear();
+        stereoSrc.shrink_to_fit();
     }
     const size_t totalFrames = stereo44.size() / 2;
 

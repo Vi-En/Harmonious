@@ -7,9 +7,10 @@
 namespace harmonious {
 
 struct TrackAnalysis {
-    double bpm = 0.0;       // 60.0..180.0 (0 = unknown)
-    int musicalKey = -1;    // 0..11 = C..B Major, 12..23 = C..B Minor (-1 = unknown)
-    double confidence = 0.0; // 0..1
+    double bpm = 0.0;          // 60.0..180.0 (0 = unknown), refined to sub-BPM precision
+    double firstBeatSec = 0.0; // Detected downbeat phase offset in [0, 60/bpm)
+    int musicalKey = -1;       // 0..11 = C..B Major, 12..23 = C..B Minor (-1 = unknown)
+    double confidence = 0.0;   // 0..1
 
     bool valid() const { return bpm > 0.0 || musicalKey >= 0; }
 };

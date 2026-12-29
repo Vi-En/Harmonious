@@ -29,6 +29,7 @@ public:
     bool isOpen() const override { return handle_ != nullptr; }
     StreamFormat actualFormat() const override { return actualFormat_; }
     double latencyMs() const override;
+    uint64_t xrunCount() const override;
 
 private:
     HarmoniousPwHandle* handle_ = nullptr;

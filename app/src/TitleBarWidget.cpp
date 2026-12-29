@@ -3,6 +3,7 @@
 #include "IconEngine.h"
 #include "Theme.h"
 
+#include <QApplication>
 #include <QHBoxLayout>
 #include <QMouseEvent>
 #include <QPainter>
@@ -53,6 +54,13 @@ TitleBarWidget::TitleBarWidget(QWidget* parent)
 
     lay->addStretch(1);
 
+    miniBtn_ = new IconButton(IconId::Collapse);
+    miniBtn_->setFixedSize(36, 34);
+    miniBtn_->setIconSizePx(13);
+    miniBtn_->setFocusPolicy(Qt::NoFocus);
+    miniBtn_->setToolTip("Compact Mini-Player (Ctrl+M)");
+    connect(miniBtn_, &IconButton::clicked, this, &TitleBarWidget::miniPlayerRequested);
+
     minBtn_ = new IconButton(IconId::WindowMin);
     minBtn_->setFixedSize(40, 34);
     minBtn_->setIconSizePx(13);
@@ -74,6 +82,7 @@ TitleBarWidget::TitleBarWidget(QWidget* parent)
     closeBtn_->setToolTip("Close");
     connect(closeBtn_, &IconButton::clicked, this, &TitleBarWidget::closeRequested);
 
+    lay->addWidget(miniBtn_);
     lay->addWidget(minBtn_);
     lay->addWidget(maxBtn_);
     lay->addWidget(closeBtn_);
@@ -101,18 +110,42 @@ void TitleBarWidget::paintEvent(QPaintEvent*) {
 
 void TitleBarWidget::mousePressEvent(QMouseEvent* event) {
     if (event->button() == Qt::LeftButton) {
-        if (auto* w = window()) {
-            if (auto* wh = w->windowHandle()) {
-                wh->startSystemMove();
-                event->accept();
-                return;
-            }
-        }
+        dragCandidate_ = true;
+        dragStarted_ = false;
+        dragPressGlobal_ = event->globalPosition().toPoint();
+        event->accept();
+        return;
     }
     QWidget::mousePressEvent(event);
 }
 
+void TitleBarWidget::mouseMoveEvent(QMouseEvent* event) {
+    // Defer startSystemMove() until drag distance exceeds threshold so double-click maximize always fires on Wayland/X11.
+    if (dragCandidate_ && !dragStarted_ && (event->buttons() & Qt::LeftButton)) {
+        const QPoint delta = event->globalPosition().toPoint() - dragPressGlobal_;
+        if (delta.manhattanLength() >= QApplication::startDragDistance()) {
+            dragStarted_ = true;
+            if (auto* w = window()) {
+                if (auto* wh = w->windowHandle()) {
+                    wh->startSystemMove();
+                }
+            }
+            event->accept();
+            return;
+        }
+    }
+    QWidget::mouseMoveEvent(event);
+}
+
+void TitleBarWidget::mouseReleaseEvent(QMouseEvent* event) {
+    dragCandidate_ = false;
+    dragStarted_ = false;
+    QWidget::mouseReleaseEvent(event);
+}
+
 void TitleBarWidget::mouseDoubleClickEvent(QMouseEvent* event) {
+    dragCandidate_ = false;
+    dragStarted_ = false;
     if (event->button() == Qt::LeftButton) {
         emit maximizeToggleRequested();
         event->accept();

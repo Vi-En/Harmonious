@@ -54,6 +54,7 @@ signals:
     void playNextRequested(const harmonious::TrackRecord& track);
     void enqueueTracksRequested(const std::vector<harmonious::TrackRecord>& tracks);
     void editTagsRequested(const harmonious::TrackRecord& track);
+    void editTagsBatchRequested(const std::vector<harmonious::TrackRecord>& tracks);
     void scanTrackLoudnessRequested(const harmonious::TrackRecord& track);
     void deleteTracksRequested(const std::vector<harmonious::TrackRecord>& tracks);
     void fetchLyricsRequested(const harmonious::TrackRecord& track);
@@ -89,6 +90,8 @@ private:
     AnimatedStackWidget* stack_ = nullptr;
 
     QWidget* allTracksPage_ = nullptr;
+    SegmentedSwitchWidget* quickFilter_ = nullptr;
+    int quickFilterMode_ = 0; // 0=All, 1=Lossless, 2=Hi-Res, 3=DSD, 4=Favorites
     QWidget* emptyState_ = nullptr;
     QTableView* allView_ = nullptr;
     TrackTableModel* allModel_ = nullptr;

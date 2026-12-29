@@ -26,10 +26,11 @@ void ParametricEq::configure(const ParametricEqConfig& config, uint32_t sampleRa
         }
     }
 
-    // Up to 60-band parametric EQ with per-channel Stereo/L/R/M/S routing
+    // Up to 60-band parametric EQ with per-channel Stereo/L/R/M/S routing.
+    // Preserve active filter states across band-count changes to eliminate blind-toggle clicks.
     const size_t count = std::min(config.bands.size(), kMaxEqBands);
-    const bool countChanged = (sections_.size() != count);
-    sections_.resize(count);
+    if (sections_.size() < count) sections_.resize(count);
+    if (sections_.size() > count) sections_.resize(count);
     bandActive_.assign(count, false);
     bandChannels_.assign(count, EqChannel::Stereo);
     hasMidSide_ = false;
@@ -38,9 +39,6 @@ void ParametricEq::configure(const ParametricEqConfig& config, uint32_t sampleRa
         const auto& b = config.bands[i];
         bandChannels_[i] = b.channel;
         sections_[i].setChannels(channels_);
-        if (countChanged) {
-            sections_[i].reset();
-        }
         if (b.enabled) {
             sections_[i].configure(b.type, b.freqHz, b.gainDb, b.q,
                                    static_cast<double>(sampleRate_));
@@ -130,6 +128,37 @@ size_t ParametricEq::activeBandCount() const {
     }
     for (bool a : bandActive_) if (a) ++count;
     return count;
+}
+
+bool ParametricEq::hasDistinctChannelBands() const {
+    if (graphicMode_) return false;
+    for (size_t i = 0; i < sections_.size(); ++i) {
+        if (bandActive_[i] && (bandChannels_[i] == EqChannel::Left || bandChannels_[i] == EqChannel::Right)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+double ParametricEq::compositeMagnitudeDbForChannel(double freqHz, double sampleRate, int channel) const {
+    if (sampleRate <= 0.0) return 0.0;
+    std::complex<double> resp{1.0, 0.0};
+    if (graphicMode_) {
+        for (size_t i = 0; i < kGraphicEqBands; ++i) {
+            if (graphicActive_[i]) {
+                resp *= graphicSections_[i].complexResponse(freqHz, sampleRate);
+            }
+        }
+    } else {
+        for (size_t i = 0; i < sections_.size(); ++i) {
+            if (!bandActive_[i]) continue;
+            const EqChannel ch = bandChannels_[i];
+            if (channel == 0 && ch == EqChannel::Right) continue;
+            if (channel == 1 && ch == EqChannel::Left) continue;
+            resp *= sections_[i].complexResponse(freqHz, sampleRate);
+        }
+    }
+    return 20.0 * std::log10(std::max(std::abs(resp), 1e-12));
 }
 
 double ParametricEq::compositeMagnitudeDb(double freqHz, double sampleRate) const {

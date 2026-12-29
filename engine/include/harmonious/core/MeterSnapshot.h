@@ -22,6 +22,12 @@ struct MeterSnapshot {
     float compGrDb = 0.0f;
     float limiterGrDb = 0.0f;
     float agcGainDb = 0.0f;
+    // Live EBU R128 / ITU-R BS.1770-4 loudness metrics (computed lock-free off audio thread)
+    float lufsMomentary = -70.0f;
+    float lufsShortTerm = -70.0f;
+    float lufsIntegrated = -70.0f;
+    float lufsRange = 0.0f;
+    float truePeakDbtp = -120.0f;
     uint32_t sampleRate = 48000;
 
     MeterSnapshot() {

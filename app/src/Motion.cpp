@@ -38,8 +38,13 @@ MotionClock::MotionClock(QObject* parent)
 }
 
 void MotionClock::updateRefreshRate() {
-    // Strictly fixed 60.0 FPS cadence (16.6667 ms target period) regardless of display refresh rate.
-    intervalMs_ = 16;
+    // Pace smoothly at the primary display's native refresh rate (clamped 30..240 Hz).
+    double hz = 60.0;
+    if (auto* screen = QGuiApplication::primaryScreen()) {
+        const double r = screen->refreshRate();
+        if (r >= 30.0 && r <= 240.0) hz = r;
+    }
+    intervalMs_ = std::max(4, static_cast<int>(std::floor(1000.0 / hz)));
     timer_.setInterval(intervalMs_);
 }
 
@@ -82,9 +87,8 @@ void MotionClock::nudge() {
 
 void MotionClock::onTick() {
     const double rawDt = static_cast<double>(elapsed_.nsecsElapsed()) * 1e-9;
-    // Fixed 60.0 FPS phase accumulator: wait if called slightly early on high-HZ hosts
-    constexpr double kFrameSec = 1.0 / 60.0;
-    if (!instantMode_ && rawDt < kFrameSec * 0.85) {
+    const double targetSec = static_cast<double>(intervalMs_) * 0.001;
+    if (!instantMode_ && rawDt < targetSec * 0.80) {
         return;
     }
     elapsed_.restart();
